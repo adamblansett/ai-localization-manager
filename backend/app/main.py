@@ -1,15 +1,44 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import func, select
 
 from app.api.v1.router import api_v1_router
 from app.core.config import Settings, get_settings, validate_production_security
 from app.core.middleware import SecurityHeadersMiddleware
+from app.db.session import create_async_engine_from_url, create_session_factory, init_db
+from app.models.localization import Project
+from app.review.service import seed_demo_project
 
 
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     """Construct and configure the FastAPI application."""
     cfg = settings_override or get_settings()
     validate_production_security(cfg)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        engine = create_async_engine_from_url(cfg.database_url)
+        session_factory = create_session_factory(engine)
+        application.state.settings = cfg
+        application.state.engine = engine
+        application.state.session_factory = session_factory
+
+        await init_db(engine)
+        if cfg.auto_seed_demo and cfg.app_env.strip().lower() == "development":
+            async with session_factory() as session:
+                count = (
+                    await session.execute(select(func.count()).select_from(Project))
+                ).scalar_one()
+                if count == 0:
+                    await seed_demo_project(session)
+
+        try:
+            yield
+        finally:
+            await engine.dispose()
 
     application = FastAPI(
         title=cfg.app_name,
@@ -19,7 +48,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "for multi-locale asset sync, translation memory QA, and cultural nuance "
             "alignment."
         ),
+        lifespan=lifespan,
     )
+    application.state.settings = cfg
 
     application.add_middleware(
         CORSMiddleware,
