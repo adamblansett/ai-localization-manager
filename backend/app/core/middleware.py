@@ -1,12 +1,14 @@
+import time
 import uuid
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import Settings
+from app.core.metrics import metrics_registry
 
 
 class SecurityHeadersMiddleware:
-    """Pure ASGI middleware injecting X-Request-ID and baseline security headers."""
+    """Pure ASGI middleware injecting X-Request-ID, security headers, and HTTP metrics."""
 
     def __init__(self, app: ASGIApp, settings: Settings) -> None:
         self.app = app
@@ -16,6 +18,11 @@ class SecurityHeadersMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+
+        started = time.perf_counter()
+        method = str(scope.get("method") or "GET")
+        path = str(scope.get("path") or "/")
+        status_code = 500
 
         request_id: str | None = None
         for key, value in scope.get("headers") or []:
@@ -27,7 +34,9 @@ class SecurityHeadersMiddleware:
         resolved_id = request_id or str(uuid.uuid4())
 
         async def send_wrapper(message: Message) -> None:
+            nonlocal status_code
             if message["type"] == "http.response.start":
+                status_code = int(message.get("status", 200))
                 headers = list(message.get("headers") or [])
                 existing = {k.lower() for k, _ in headers}
 
@@ -52,4 +61,8 @@ class SecurityHeadersMiddleware:
                 message = {**message, "headers": headers}
             await send(message)
 
-        await self.app(scope, receive, send_wrapper)
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            elapsed = time.perf_counter() - started
+            metrics_registry.record_http_request(method, path, status_code, elapsed)

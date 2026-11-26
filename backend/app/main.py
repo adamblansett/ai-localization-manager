@@ -5,9 +5,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, select
 
+from app.api.deps import seed_demo_users
 from app.api.v1.router import api_v1_router
 from app.core.config import Settings, get_settings, validate_production_security
 from app.core.middleware import SecurityHeadersMiddleware
+from app.core.telemetry import configure_telemetry
 from app.db.session import create_async_engine_from_url, create_session_factory, init_db
 from app.models.localization import Project
 from app.review.service import seed_demo_project
@@ -27,8 +29,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         application.state.session_factory = session_factory
 
         await init_db(engine)
-        if cfg.auto_seed_demo and cfg.app_env.strip().lower() == "development":
-            async with session_factory() as session:
+        async with session_factory() as session:
+            if cfg.auth_auto_seed_demo_users and cfg.app_env.strip().lower() != "production":
+                await seed_demo_users(session)
+            if cfg.auto_seed_demo and cfg.app_env.strip().lower() in {"development", "test"}:
                 count = (
                     await session.execute(select(func.count()).select_from(Project))
                 ).scalar_one()
@@ -61,6 +65,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     )
     application.add_middleware(SecurityHeadersMiddleware, settings=cfg)
     application.include_router(api_v1_router, prefix=cfg.api_v1_prefix)
+    configure_telemetry(application, cfg)
     return application
 
 

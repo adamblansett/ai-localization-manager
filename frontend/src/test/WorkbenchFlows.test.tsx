@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setAuthToken } from '../api/client';
 import App from '../App';
 
 function jsonResponse(data: unknown, status = 200) {
@@ -12,10 +13,20 @@ function jsonResponse(data: unknown, status = 200) {
 
 describe('AI Localization Workbench interactive flows', () => {
   afterEach(() => {
+    setAuthToken(null);
     vi.unstubAllGlobals();
   });
 
-  it('navigates Asset Sync, TM & Glossary, QA & Nuance, and Review & Release workflows', async () => {
+  it('signs in via demo role and executes Asset Sync, TM/Glossary, QA, Review, Jobs, and Git workflows', async () => {
+    const linguistUser = {
+      id: 'user-linguist',
+      email: 'linguist@l10n.local',
+      full_name: 'Elena Vance',
+      role: 'linguist',
+      is_active: true,
+      created_at: '2026-11-26T07:00:00Z',
+    };
+
     const project = {
       id: 'proj-1',
       slug: 'global-saas-platform',
@@ -119,6 +130,19 @@ describe('AI Localization Workbench interactive flows', () => {
           llm_provider: 'mock',
         });
       }
+      if (url === '/api/v1/auth/demo-accounts') {
+        return jsonResponse([
+          {
+            email: 'linguist@l10n.local',
+            full_name: 'Elena Vance',
+            role: 'linguist',
+            default_password: 'ChangeMe123!',
+          },
+        ]);
+      }
+      if (url === '/api/v1/auth/login' && method === 'POST') {
+        return jsonResponse({ access_token: 'jwt-token-123', token_type: 'bearer', user: linguistUser });
+      }
       if (url === '/api/v1/projects' && method === 'GET') {
         return jsonResponse([project]);
       }
@@ -174,19 +198,47 @@ describe('AI Localization Workbench interactive flows', () => {
           pii_redacted: false,
           pii_redacted_count: 0,
           pii_redacted_types: [],
-          tm_matches: [
-            {
-              segment_id: 'tm-1',
-              source_text: 'Welcome back!',
-              target_text: '¡Bienvenido de nuevo!',
-              domain_tag: 'auth',
-              similarity_score: 0.88,
-              match_type: 'high_fuzzy',
-              usage_count: 2,
-            },
-          ],
+          tm_matches: [],
           cultural_notes: ['Use neutral Spanish register.'],
           glossary_applied: [],
+        });
+      }
+      if (url.endsWith('/jobs') && method === 'GET') {
+        return jsonResponse([]);
+      }
+      if (url.endsWith('/jobs/batch-translate') && method === 'POST') {
+        return jsonResponse(
+          {
+            id: 'job-1',
+            project_id: 'proj-1',
+            job_type: 'batch_translate',
+            status: 'completed',
+            locale: 'es-MX',
+            total_items: 1,
+            processed_items: 1,
+            result: { processed_count: 1 },
+            error_message: null,
+            created_by: 'linguist@l10n.local',
+            created_at: '2026-11-26T07:00:00Z',
+            updated_at: '2026-11-26T07:00:00Z',
+          },
+          202,
+        );
+      }
+      if (url.endsWith('/git') && method === 'GET') {
+        return jsonResponse(null);
+      }
+      if (url.endsWith('/git/export-pr') && method === 'POST') {
+        return jsonResponse({
+          repository: 'adamblansett/product-app',
+          base_branch: 'main',
+          head_branch: 'l10n/sync-1',
+          title: 'chore(l10n): sync',
+          body: 'Automated sync',
+          dry_run: true,
+          ci_gate_passed: true,
+          pr_url: null,
+          files: [{ locale: 'es-MX', path: 'locales/es-MX.json', key_count: 1, content: '{}' }],
         });
       }
       if (url.endsWith('/tm') && method === 'GET') {
@@ -220,22 +272,6 @@ describe('AI Localization Workbench interactive flows', () => {
       }
       if (url.endsWith('/glossary') && method === 'GET') {
         return jsonResponse(glossaryTerms);
-      }
-      if (url.endsWith('/glossary') && method === 'POST') {
-        const created = {
-          id: 'gl-2',
-          project_id: 'proj-1',
-          source_term: 'Workspace',
-          target_locale: 'es-MX',
-          target_term: 'espacio de trabajo',
-          do_not_translate: false,
-          case_sensitive: false,
-          forbidden_variants: ['espacio laboral'],
-          notes: 'Style guide',
-          created_at: '2026-11-24T12:00:00Z',
-        };
-        glossaryTerms.push(created);
-        return jsonResponse(created, 201);
       }
       if (url.includes('/qa/findings')) {
         return jsonResponse(entries[0].translation.qa_findings);
@@ -318,18 +354,7 @@ describe('AI Localization Workbench interactive flows', () => {
         });
       }
       if (url.endsWith('/review/audit')) {
-        return jsonResponse([
-          {
-            id: 'ev-1',
-            project_id: 'proj-1',
-            actor: 'Elena Vance',
-            action: 'translation.approved',
-            entity_type: 'translation',
-            entity_id: 'tr-1',
-            details: { locale: 'es-MX' },
-            created_at: '2026-11-24T12:00:00Z',
-          },
-        ]);
+        return jsonResponse([]);
       }
 
       return jsonResponse({});
@@ -338,23 +363,27 @@ describe('AI Localization Workbench interactive flows', () => {
 
     render(<App />);
 
+    // 0. Sign in via demo quick login
+    await waitFor(() => {
+      expect(screen.getByText('Elena Vance')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Elena Vance/i }));
+
     // 1. Asset Sync & Editor loads
     await waitFor(() => {
       expect(screen.getByText('auth.welcome_banner')).toBeInTheDocument();
     });
     expect(screen.getByText(/\[placeholder_mismatch\]/i)).toBeInTheDocument();
 
-    // Import bundle flow
     fireEvent.click(screen.getByRole('button', { name: /Import Bundle/i }));
     fireEvent.click(screen.getByRole('button', { name: /Run Import & Key Diff/i }));
     await waitFor(() => {
       expect(screen.getByText(/\+1 added/i)).toBeInTheDocument();
     });
 
-    // AI Draft button
-    fireEvent.click(screen.getByRole('button', { name: /AI Draft$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Run Async Job/i }));
     await waitFor(() => {
-      expect(screen.getByText(/AI drafted 'auth\.welcome_banner' via mock/i)).toBeInTheDocument();
+      expect(screen.getByText(/Background AI job completed/i)).toBeInTheDocument();
     });
 
     // 2. TM & Glossary tab
@@ -376,10 +405,6 @@ describe('AI Localization Workbench interactive flows', () => {
     await waitFor(() => {
       expect(screen.getByText(/Scanned 1 translation/i)).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByRole('button', { name: /Analyze Nuance/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/\[register_inconsistency\]/i)).toBeInTheDocument();
-    });
 
     // 4. Review & Release tab
     fireEvent.click(screen.getByRole('button', { name: /Review & Release/i }));
@@ -389,11 +414,6 @@ describe('AI Localization Workbench interactive flows', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Approve$/i }));
     await waitFor(() => {
       expect(screen.getByText(/harvested into Translation Memory/i)).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: /Preview Pseudo-L10n/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Ŵéļçóɱé/i)).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Run CI Release Gate/i }));

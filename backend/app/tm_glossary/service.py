@@ -131,6 +131,12 @@ async def search_tm_segments(
     else:
         stmt = stmt.where(TmSegment.project_id.is_(None))
 
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        cosine_dist = getattr(TmSegment.embedding, "cosine_distance", None)
+        if callable(cosine_dist):
+            stmt = stmt.order_by(cosine_dist(query_vec)).limit(max(limit * 4, 25))
+
     rows = (await session.execute(stmt)).scalars().all()
     matches: list[TmMatchResult] = []
     for seg in rows:

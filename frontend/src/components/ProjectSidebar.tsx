@@ -118,6 +118,9 @@ export function ProjectSidebar({
                   <option value="po">PO</option>
                   <option value="arb">ARB</option>
                   <option value="markdown">Markdown</option>
+                  <option value="xliff">XLIFF 2.0</option>
+                  <option value="android_xml">Android XML</option>
+                  <option value="ios_strings">iOS .strings</option>
                 </select>
               </div>
             </div>

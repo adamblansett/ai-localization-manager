@@ -1,31 +1,32 @@
 from collections import Counter
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_current_user, require_roles
 from app.api.v1.helpers import (
     get_project_or_404,
     load_project_glossary,
     to_catalog_entry_read,
     to_parity_read,
 )
-from app.catalogs.diff import (
-    compute_locale_parity,
-    compute_text_hash,
-    extract_placeholders,
-)
-from app.catalogs.formats import parse_bundle
+from app.catalogs.diff import compute_locale_parity
+from app.catalogs.formats import detect_format_from_filename
+from app.catalogs.importer import apply_bundle_import
 from app.core.config import Settings
+from app.core.rate_limit import rate_limit_llm
+from app.core.security import EDITOR_ROLES
 from app.db.session import get_app_settings, get_db
 from app.llm.router import LlmLocalizationRouter
-from app.models.localization import QaFinding, SourceKey, TranslationEntry
+from app.models.localization import QaFinding, SourceKey, TranslationEntry, User
 from app.review.service import record_audit_event, sync_translation_qa
 from app.schemas.localization import (
     AiTranslateRequest,
     AiTranslateResponse,
     BatchTranslateRequest,
     BatchTranslateResponse,
+    BundleFormatLiteral,
     BundleImportRequest,
     BundleImportResponse,
     CatalogEntryRead,
@@ -38,203 +39,78 @@ from app.tm_glossary.service import search_tm_segments
 
 router = APIRouter(prefix="/projects/{project_id}/catalogs", tags=["catalogs"])
 
+_MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
 
 @router.post("/import", response_model=BundleImportResponse)
 async def import_bundle(
     project_id: str,
     payload: BundleImportRequest,
+    current_user: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
 ) -> BundleImportResponse:
-    """Parse and import a source or target JSON/PO/ARB/Markdown resource bundle."""
+    """Parse and import a source or target localization bundle."""
     project = await get_project_or_404(session, project_id)
-
     try:
-        parsed_entries = parse_bundle(payload.content, payload.format)
+        return await apply_bundle_import(
+            session,
+            project=project,
+            content=payload.content,
+            fmt=payload.format,
+            locale=payload.locale,
+            is_source=payload.is_source,
+            actor=current_user.email,
+            mark_approved=payload.mark_approved,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    resolved_locale = (payload.locale or "").strip() or (
-        project.source_locale
-        if payload.is_source
-        else (project.target_locales_json[0] if project.target_locales_json else "")
-    )
-    if not resolved_locale:
+
+@router.post("/upload", response_model=BundleImportResponse)
+async def upload_bundle_file(
+    project_id: str,
+    file: UploadFile = File(...),
+    bundle_format: BundleFormatLiteral | None = Form(default=None, alias="format"),
+    locale: str | None = Form(default=None),
+    is_source: bool = Form(default=True),
+    mark_approved: bool = Form(default=False),
+    current_user: User = Depends(require_roles(*EDITOR_ROLES)),
+    session: AsyncSession = Depends(get_db),
+) -> BundleImportResponse:
+    """Upload a localization file via multipart/form-data and run diff + QA."""
+    project = await get_project_or_404(session, project_id)
+    raw_bytes = await file.read(_MAX_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > _MAX_UPLOAD_BYTES:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="A target locale must be specified when importing target translations.",
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Uploaded bundle exceeds 5 MB limit.",
         )
 
-    existing_keys = list(
-        (
-            await session.execute(
-                select(SourceKey).where(SourceKey.project_id == project.id)
-            )
-        ).scalars()
-    )
-    key_by_name = {sk.key_name: sk for sk in existing_keys}
-    glossary_terms = await load_project_glossary(session, project.id)
+    try:
+        resolved_fmt = bundle_format or detect_format_from_filename(file.filename or "")
+        text_content = raw_bytes.decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    added_keys: list[str] = []
-    updated_keys: list[str] = []
-    unchanged_keys: list[str] = []
-    stale_flagged = 0
-    qa_findings_created = 0
-
-    if payload.is_source:
-        existing_translations = list(
-            (
-                await session.execute(
-                    select(TranslationEntry).where(TranslationEntry.project_id == project.id)
-                )
-            ).scalars()
+    try:
+        return await apply_bundle_import(
+            session,
+            project=project,
+            content=text_content,
+            fmt=resolved_fmt,
+            locale=locale,
+            is_source=is_source,
+            actor=current_user.email,
+            mark_approved=mark_approved,
         )
-        translations_by_key: dict[str, list[TranslationEntry]] = {}
-        for tr in existing_translations:
-            translations_by_key.setdefault(tr.source_key_id, []).append(tr)
-
-        for entry in parsed_entries:
-            new_hash = compute_text_hash(entry.text)
-            placeholders = extract_placeholders(entry.text)
-            existing = key_by_name.get(entry.key_name)
-            if existing is None:
-                sk = SourceKey(
-                    project_id=project.id,
-                    key_name=entry.key_name,
-                    source_text=entry.text,
-                    source_hash=new_hash,
-                    context=entry.context,
-                    max_length=entry.max_length,
-                    bundle_format=payload.format,
-                    metadata_json=entry.metadata,
-                    placeholders_json=placeholders,
-                )
-                session.add(sk)
-                await session.flush()
-                key_by_name[sk.key_name] = sk
-                added_keys.append(entry.key_name)
-            elif existing.source_hash != new_hash or existing.context != entry.context:
-                changed_text = existing.source_hash != new_hash
-                existing.source_text = entry.text
-                existing.source_hash = new_hash
-                existing.context = entry.context or existing.context
-                existing.max_length = (
-                    entry.max_length if entry.max_length is not None else existing.max_length
-                )
-                existing.bundle_format = payload.format
-                existing.metadata_json = entry.metadata
-                existing.placeholders_json = placeholders
-                await session.flush()
-                updated_keys.append(entry.key_name)
-
-                if changed_text:
-                    for tr in translations_by_key.get(existing.id, []):
-                        if tr.status != "missing" and tr.source_hash_at_translation != new_hash:
-                            stale_flagged += 1
-                            findings = await sync_translation_qa(
-                                session,
-                                project=project,
-                                source_key=existing,
-                                translation=tr,
-                                glossary_terms=glossary_terms,
-                            )
-                            qa_findings_created += len(findings)
-            else:
-                unchanged_keys.append(entry.key_name)
-    else:
-        existing_targets = list(project.target_locales_json or [])
-        if resolved_locale not in existing_targets and resolved_locale != project.source_locale:
-            project.target_locales_json = [*existing_targets, resolved_locale]
-
-        existing_locale_tr = {
-            tr.source_key_id: tr
-            for tr in (
-                await session.execute(
-                    select(TranslationEntry).where(
-                        TranslationEntry.project_id == project.id,
-                        TranslationEntry.locale == resolved_locale,
-                    )
-                )
-            ).scalars()
-        }
-
-        for entry in parsed_entries:
-            sk_opt = key_by_name.get(entry.key_name)
-            if sk_opt is None:
-                continue
-            existing_tr = existing_locale_tr.get(sk_opt.id)
-            target_status = "approved" if payload.mark_approved else "draft"
-            if existing_tr is None:
-                tr = TranslationEntry(
-                    project_id=project.id,
-                    source_key_id=sk_opt.id,
-                    locale=resolved_locale,
-                    translated_text=entry.text,
-                    status=target_status,
-                    source_hash_at_translation=sk_opt.source_hash,
-                    provider="import",
-                )
-                session.add(tr)
-                await session.flush()
-                added_keys.append(entry.key_name)
-            elif (
-                existing_tr.translated_text != entry.text
-                or existing_tr.source_hash_at_translation != sk_opt.source_hash
-            ):
-                existing_tr.translated_text = entry.text
-                existing_tr.status = target_status
-                existing_tr.source_hash_at_translation = sk_opt.source_hash
-                existing_tr.provider = "import"
-                tr = existing_tr
-                await session.flush()
-                updated_keys.append(entry.key_name)
-            else:
-                unchanged_keys.append(entry.key_name)
-                continue
-
-            findings = await sync_translation_qa(
-                session,
-                project=project,
-                source_key=sk_opt,
-                translation=tr,
-                glossary_terms=glossary_terms,
-            )
-            qa_findings_created += len(findings)
-
-    await record_audit_event(
-        session,
-        project_id=project.id,
-        actor=payload.actor,
-        action="bundle.imported",
-        entity_type="catalog",
-        entity_id=project.id,
-        details={
-            "format": payload.format,
-            "is_source": payload.is_source,
-            "locale": resolved_locale,
-            "added": len(added_keys),
-            "updated": len(updated_keys),
-            "stale_flagged": stale_flagged,
-        },
-    )
-    await session.commit()
-
-    return BundleImportResponse(
-        project_id=project.id,
-        format=payload.format,
-        is_source=payload.is_source,
-        locale=resolved_locale,
-        parsed_count=len(parsed_entries),
-        added_keys=added_keys,
-        updated_keys=updated_keys,
-        unchanged_keys=unchanged_keys,
-        stale_translations_flagged=stale_flagged,
-        qa_findings_created=qa_findings_created,
-    )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.get("/parity", response_model=ProjectParityResponse)
 async def get_catalog_parity(
     project_id: str,
+    _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> ProjectParityResponse:
     """Compute per-locale parity coverage, staleness, and QA error blocker matrix."""
@@ -321,6 +197,7 @@ async def list_catalog_entries(
     only_qa_errors: bool = False,
     only_stale: bool = False,
     search: str | None = None,
+    _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> list[CatalogEntryRead]:
     """List source keys paired with translations and QA findings for a target locale."""
@@ -396,6 +273,7 @@ async def upsert_translation(
     source_key_id: str,
     locale: str,
     payload: TranslationUpsertRequest,
+    current_user: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
 ) -> CatalogEntryRead:
     """Save a manual translation edit, run deterministic QA + nuance checks, and persist."""
@@ -450,7 +328,7 @@ async def upsert_translation(
     await record_audit_event(
         session,
         project_id=project.id,
-        actor=payload.actor,
+        actor=current_user.email,
         action="translation.updated",
         entity_type="translation",
         entity_id=tr.id,
@@ -466,6 +344,8 @@ async def ai_translate_entry(
     project_id: str,
     source_key_id: str,
     payload: AiTranslateRequest,
+    _: None = Depends(rate_limit_llm),
+    current_user: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> AiTranslateResponse:
@@ -545,7 +425,7 @@ async def ai_translate_entry(
     await record_audit_event(
         session,
         project_id=project.id,
-        actor=payload.actor,
+        actor=current_user.email,
         action="translation.ai_drafted",
         entity_type="translation",
         entity_id=tr.id,
@@ -588,6 +468,8 @@ async def ai_translate_entry(
 async def batch_translate_missing(
     project_id: str,
     payload: BatchTranslateRequest,
+    _: None = Depends(rate_limit_llm),
+    current_user: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> BatchTranslateResponse:
@@ -692,7 +574,7 @@ async def batch_translate_missing(
     await record_audit_event(
         session,
         project_id=project.id,
-        actor=payload.actor,
+        actor=current_user.email,
         action="catalog.batch_ai_drafted",
         entity_type="catalog",
         entity_id=project.id,

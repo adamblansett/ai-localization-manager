@@ -25,6 +25,11 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite+aiosqlite:///./ai_localization_manager.db"
 
+    redis_url: str = "redis://redis:6379/0"
+    celery_broker_url: str = "redis://redis:6379/0"
+    celery_result_backend: str = "redis://redis:6379/1"
+    task_execution_mode: Literal["inline", "celery"] = "inline"
+
     llm_default_provider: Literal["mock", "ollama", "gemini"] = "mock"
     llm_fallback_providers: str = "ollama,gemini,mock"
     ollama_base_url: str = "http://localhost:11434"
@@ -37,6 +42,17 @@ class Settings(BaseSettings):
     auto_seed_demo: bool = True
 
     auth_secret_key: str = _DEFAULT_DEV_SECRET
+    auth_token_expire_minutes: int = 480
+    auth_auto_seed_demo_users: bool = True
+
+    rate_limit_enabled: bool = True
+    rate_limit_backend: Literal["memory", "redis", "auto"] = "memory"
+    rate_limit_auth_per_minute: int = 30
+    rate_limit_llm_per_minute: int = 60
+    otel_enabled: bool = False
+
+    github_api_base_url: str = "https://api.github.com"
+    github_token: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -70,5 +86,7 @@ def validate_production_security(settings: Settings) -> None:
         )
     if "*" in settings.cors_origin_list:
         errors.append("CORS_ORIGINS must not contain wildcard '*' in production.")
+    if settings.auth_auto_seed_demo_users:
+        errors.append("AUTH_AUTO_SEED_DEMO_USERS must be false in production.")
     if errors:
         raise RuntimeError("Production security validation failed: " + " | ".join(errors))

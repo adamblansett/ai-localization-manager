@@ -1,19 +1,25 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
   Download,
   FileCode2,
   GitBranch,
+  GitPullRequest,
   History,
   XCircle,
 } from 'lucide-react';
 import { apiClient, ApiError } from '../api/client';
 import type {
   AuditEvent,
+  BackgroundJob,
   BundleFormat,
   CiGateResult,
   ExportBundleResult,
+  GitExportPrResult,
+  GitIntegration,
+  GitPullResult,
   Project,
   PseudoLocalizeResult,
   ReviewQueueItem,
@@ -22,19 +28,36 @@ import type {
 interface ReviewReleaseTabProps {
   project: Project;
   selectedLocale: string;
+  currentUserRole: string;
+  currentUserName: string;
   reviewQueue: ReviewQueueItem[];
   auditEvents: AuditEvent[];
+  jobs: BackgroundJob[];
+  gitConfig: GitIntegration | null;
   onRefresh: () => Promise<void>;
 }
+
+const FORMAT_OPTIONS: Array<{ value: BundleFormat; label: string }> = [
+  { value: 'json', label: 'JSON' },
+  { value: 'po', label: 'PO (Gettext)' },
+  { value: 'arb', label: 'ARB (Flutter)' },
+  { value: 'markdown', label: 'Markdown' },
+  { value: 'xliff', label: 'XLIFF 2.0' },
+  { value: 'android_xml', label: 'Android XML' },
+  { value: 'ios_strings', label: 'iOS .strings' },
+];
 
 export function ReviewReleaseTab({
   project,
   selectedLocale,
+  currentUserRole,
+  currentUserName,
   reviewQueue,
   auditEvents,
+  jobs,
+  gitConfig,
   onRefresh,
 }: ReviewReleaseTabProps) {
-  const [reviewer, setReviewer] = useState('Elena Vance (Lead Linguist)');
   const [comments, setComments] = useState<Record<string, string>>({});
   const [overrides, setOverrides] = useState<Record<string, string>>({});
   const [forceFlags, setForceFlags] = useState<Record<string, boolean>>({});
@@ -56,6 +79,21 @@ export function ReviewReleaseTab({
   const [approvedOnly, setApprovedOnly] = useState(true);
   const [exportResult, setExportResult] = useState<ExportBundleResult | null>(null);
 
+  const [gitRepo, setGitRepo] = useState(gitConfig?.repository ?? 'adamblansett/product-app');
+  const [gitBranch, setGitBranch] = useState(gitConfig?.branch ?? 'main');
+  const [gitSourcePath, setGitSourcePath] = useState(
+    gitConfig?.source_path ?? 'locales/en-US.json',
+  );
+  const [gitTargetTpl, setGitTargetTpl] = useState(
+    gitConfig?.target_path_template ?? 'locales/{locale}.{ext}',
+  );
+  const [gitSimContent, setGitSimContent] = useState('');
+  const [gitPullRes, setGitPullRes] = useState<GitPullResult | null>(null);
+  const [gitPrRes, setGitPrRes] = useState<GitExportPrResult | null>(null);
+  const [gitStatusMsg, setGitStatusMsg] = useState<string | null>(null);
+
+  const canApprove = currentUserRole === 'admin' || currentUserRole === 'linguist';
+
   async function handleDecision(
     item: ReviewQueueItem,
     decision: 'approved' | 'rejected' | 'in_review',
@@ -69,7 +107,7 @@ export function ReviewReleaseTab({
     try {
       const res = await apiClient.submitReviewDecision(project.id, item.translation_id, {
         decision,
-        reviewer: reviewer.trim() || 'Lead Linguist',
+        reviewer: currentUserName,
         comment,
         override_text: overrideText !== undefined ? overrideText : undefined,
         force_approve: forceApprove,
@@ -129,6 +167,58 @@ export function ReviewReleaseTab({
     URL.revokeObjectURL(url);
   }
 
+  async function handleSaveGitConfig(e: FormEvent) {
+    e.preventDefault();
+    setGitStatusMsg(null);
+    try {
+      const saved = await apiClient.upsertGitIntegration(project.id, {
+        provider: 'github',
+        repository: gitRepo.trim(),
+        branch: gitBranch.trim() || 'main',
+        source_path: gitSourcePath.trim(),
+        target_path_template: gitTargetTpl.trim(),
+        bundle_format: project.default_format || 'json',
+      });
+      setGitStatusMsg(`Saved Git integration for ${saved.repository} (${saved.branch}).`);
+      await onRefresh();
+    } catch (err) {
+      setGitStatusMsg(err instanceof Error ? err.message : 'Git save failed');
+    }
+  }
+
+  async function handleGitPull() {
+    setGitStatusMsg(null);
+    try {
+      const res = await apiClient.gitPull(project.id, {
+        simulated_content: gitSimContent.trim() ? gitSimContent.trim() : undefined,
+      });
+      setGitPullRes(res);
+      await onRefresh();
+    } catch (err) {
+      setGitStatusMsg(err instanceof Error ? err.message : 'Git pull failed');
+    }
+  }
+
+  async function handleGitExportPr() {
+    setGitStatusMsg(null);
+    try {
+      const res = await apiClient.gitExportPr(project.id, {
+        approved_only: false,
+        require_ci_gate: false,
+        dry_run: true,
+      });
+      setGitPrRes(res);
+      await onRefresh();
+    } catch (err) {
+      setGitStatusMsg(err instanceof Error ? err.message : 'Git PR export failed');
+    }
+  }
+
+  async function handleRunQaJob() {
+    await apiClient.enqueueQaJob(project.id, { locale: selectedLocale, include_nuance: true });
+    await onRefresh();
+  }
+
   return (
     <div className="space-y-6">
       <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -138,18 +228,10 @@ export function ReviewReleaseTab({
               Human-in-the-Loop Linguist Sign-Off Queue ({reviewQueue.length})
             </h3>
             <p className="text-xs text-slate-500">
-              Approving a translation commits an immutable audit entry and auto-harvests it to TM.
+              Signed in as <strong>{currentUserName}</strong> ({currentUserRole.replace('_', ' ')})
+              {!canApprove && ' — only admin or linguist roles can approve/reject releases.'}
             </p>
           </div>
-          <label className="text-xs font-medium text-slate-700">
-            Reviewer
-            <input
-              aria-label="Reviewer Name"
-              value={reviewer}
-              onChange={(e) => setReviewer(e.target.value)}
-              className="ml-2 rounded-md border border-slate-300 px-2.5 py-1 text-xs"
-            />
-          </label>
         </div>
 
         {reviewFeedback && (
@@ -240,7 +322,7 @@ export function ReviewReleaseTab({
                     placeholder="Linguist sign-off or rejection note..."
                     className="min-w-[200px] flex-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs"
                   />
-                  {item.qa_error_count > 0 && (
+                  {item.qa_error_count > 0 && canApprove && (
                     <label className="inline-flex items-center gap-1 text-[11px] text-rose-700">
                       <input
                         type="checkbox"
@@ -257,16 +339,18 @@ export function ReviewReleaseTab({
                   )}
                   <button
                     type="button"
+                    disabled={!canApprove}
                     onClick={() => void handleDecision(item, 'approved')}
-                    className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-2.5 py-1 font-semibold text-white hover:bg-emerald-800"
+                    className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-2.5 py-1 font-semibold text-white hover:bg-emerald-800 disabled:opacity-40"
                   >
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     Approve
                   </button>
                   <button
                     type="button"
+                    disabled={!canApprove}
                     onClick={() => void handleDecision(item, 'rejected')}
-                    className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 font-semibold text-rose-700 hover:bg-rose-100"
+                    className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-40"
                   >
                     <XCircle className="h-3.5 w-3.5" />
                     Reject
@@ -306,10 +390,11 @@ export function ReviewReleaseTab({
               onChange={(e) => setPseudoFormat(e.target.value as BundleFormat)}
               className="rounded-md border border-slate-300 px-2 py-1"
             >
-              <option value="json">JSON</option>
-              <option value="po">PO</option>
-              <option value="arb">ARB</option>
-              <option value="markdown">Markdown</option>
+              {FORMAT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
             <button
               type="button"
@@ -411,8 +496,140 @@ export function ReviewReleaseTab({
           )}
 
           <pre className="overflow-x-auto rounded-lg bg-slate-50 p-2.5 text-[10px] text-slate-700">
-            {`curl -fsS -X POST http://localhost:8000/api/v1/projects/${project.id}/review/ci-gate -H "Content-Type: application/json" -d '{"fail_on_missing":true,"fail_on_qa_errors":true}'`}
+            {`l10n-gate check --api-url http://localhost:8000 --project-id ${project.id} --token $L10N_TOKEN`}
           </pre>
+        </section>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex items-center gap-2">
+            <GitPullRequest className="h-4 w-4 text-indigo-600" />
+            <h3 className="text-sm font-semibold text-slate-900">Git Repo Sync & PR Export</h3>
+          </div>
+          <form onSubmit={handleSaveGitConfig} className="space-y-2 text-xs">
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                aria-label="Git Repository"
+                value={gitRepo}
+                onChange={(e) => setGitRepo(e.target.value)}
+                placeholder="owner/repo"
+                className="rounded-md border border-slate-300 px-2.5 py-1.5"
+              />
+              <input
+                aria-label="Git Branch"
+                value={gitBranch}
+                onChange={(e) => setGitBranch(e.target.value)}
+                placeholder="main"
+                className="rounded-md border border-slate-300 px-2.5 py-1.5"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                aria-label="Source Path"
+                value={gitSourcePath}
+                onChange={(e) => setGitSourcePath(e.target.value)}
+                placeholder="locales/en-US.json"
+                className="rounded-md border border-slate-300 px-2.5 py-1.5"
+              />
+              <input
+                aria-label="Target Path Template"
+                value={gitTargetTpl}
+                onChange={(e) => setGitTargetTpl(e.target.value)}
+                placeholder="locales/{locale}.{ext}"
+                className="rounded-md border border-slate-300 px-2.5 py-1.5"
+              />
+            </div>
+            <textarea
+              aria-label="Simulated Git Snapshot"
+              rows={2}
+              value={gitSimContent}
+              onChange={(e) => setGitSimContent(e.target.value)}
+              placeholder='Optional offline snapshot JSON (e.g. {"nav.dashboard":"Dashboard"})...'
+              className="w-full rounded-md border border-slate-200 p-2 font-mono text-[11px]"
+            />
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="submit"
+                className="rounded-md border border-slate-300 px-3 py-1 font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Save Git Config
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleGitPull()}
+                className="rounded-md bg-slate-900 px-3 py-1 font-semibold text-white hover:bg-slate-800"
+              >
+                Pull Source
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleGitExportPr()}
+                className="rounded-md bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
+              >
+                Preview PR Export
+              </button>
+            </div>
+          </form>
+          {gitStatusMsg && <p className="text-xs text-indigo-800">{gitStatusMsg}</p>}
+          {gitPullRes && (
+            <p className="rounded bg-emerald-50 p-2 text-xs text-emerald-900">
+              Pulled {gitPullRes.commit_sha} from {gitPullRes.repository}:{' '}
+              +{gitPullRes.import_result.added_keys.length} added, ~
+              {gitPullRes.import_result.updated_keys.length} updated.
+            </p>
+          )}
+          {gitPrRes && (
+            <div className="rounded bg-indigo-50 p-2.5 text-xs text-indigo-950">
+              <p className="font-semibold">
+                PR Preview ({gitPrRes.head_branch} → {gitPrRes.base_branch}):{' '}
+                {gitPrRes.files.length} locale file(s)
+              </p>
+              <ul className="mt-1 list-disc pl-4 font-mono text-[11px]">
+                {gitPrRes.files.map((f) => (
+                  <li key={f.path}>
+                    {f.path} ({f.key_count} keys)
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+
+        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Clock className="h-4 w-4 text-indigo-600" />
+              <h3 className="text-sm font-semibold text-slate-900">Background Jobs & Workers</h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleRunQaJob()}
+              className="rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+            >
+              Enqueue QA Scan ({selectedLocale})
+            </button>
+          </div>
+          <div className="max-h-48 space-y-1.5 overflow-y-auto text-xs">
+            {jobs.map((job) => (
+              <div
+                key={job.id}
+                className="flex items-center justify-between rounded-md border border-slate-100 p-2"
+              >
+                <div>
+                  <span className="font-mono font-semibold text-slate-800">{job.job_type}</span>{' '}
+                  <span className="text-slate-500">({job.locale ?? 'all'})</span>
+                  <p className="text-[11px] text-slate-400">by {job.created_by}</p>
+                </div>
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                  {job.status} ({job.processed_items}/{job.total_items})
+                </span>
+              </div>
+            ))}
+            {jobs.length === 0 && (
+              <p className="py-4 text-center text-xs text-slate-500">No background jobs yet.</p>
+            )}
+          </div>
         </section>
       </div>
 
@@ -431,10 +648,11 @@ export function ReviewReleaseTab({
               onChange={(e) => setExportFormat(e.target.value as BundleFormat)}
               className="rounded-md border border-slate-300 px-2 py-1"
             >
-              <option value="json">JSON</option>
-              <option value="po">PO</option>
-              <option value="arb">ARB</option>
-              <option value="markdown">Markdown</option>
+              {FORMAT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
             <label className="inline-flex items-center gap-1.5 text-slate-700">
               <input

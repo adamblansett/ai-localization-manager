@@ -3,7 +3,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-BundleFormatLiteral = Literal["json", "po", "arb", "markdown"]
+BundleFormatLiteral = Literal[
+    "json",
+    "po",
+    "arb",
+    "markdown",
+    "xliff",
+    "android_xml",
+    "ios_strings",
+]
 TranslationStatusLiteral = Literal["missing", "draft", "in_review", "approved", "rejected"]
 
 
@@ -358,3 +366,129 @@ class AuditEventRead(BaseModel):
     entity_id: str
     details: dict[str, Any]
     created_at: datetime
+
+
+class UserRead(BaseModel):
+    id: str
+    email: str
+    full_name: str
+    role: str
+    is_active: bool
+    created_at: datetime
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+    full_name: str = Field(min_length=2, max_length=200)
+    password: str = Field(min_length=8, max_length=128)
+    role: str = "viewer"
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserRead
+
+
+class DemoAccountInfo(BaseModel):
+    email: str
+    full_name: str
+    role: str
+    default_password: str
+
+
+class BackgroundJobRead(BaseModel):
+    id: str
+    project_id: str
+    job_type: str
+    status: str
+    locale: str | None = None
+    total_items: int
+    processed_items: int
+    result: dict[str, Any]
+    error_message: str | None = None
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class BatchJobRequest(BaseModel):
+    locale: str = Field(min_length=2, max_length=24)
+    include_stale: bool = False
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+class QaJobRequest(BaseModel):
+    locale: str | None = None
+    include_nuance: bool = True
+
+
+class GitIntegrationUpsert(BaseModel):
+    provider: Literal["github", "gitlab"] = "github"
+    repository: str = Field(min_length=3, max_length=255)
+    branch: str = Field(default="main", min_length=1, max_length=120)
+    source_path: str = Field(default="locales/en-US.json", min_length=1, max_length=255)
+    target_path_template: str = Field(
+        default="locales/{locale}.{ext}", min_length=1, max_length=255
+    )
+    bundle_format: BundleFormatLiteral = "json"
+
+
+class GitIntegrationRead(BaseModel):
+    id: str
+    project_id: str
+    provider: str
+    repository: str
+    branch: str
+    source_path: str
+    target_path_template: str
+    bundle_format: str
+    last_synced_sha: str | None = None
+    last_synced_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class GitPullRequest(BaseModel):
+    simulated_content: str | None = None
+    commit_sha: str | None = None
+
+
+class GitPullResponse(BaseModel):
+    repository: str
+    branch: str
+    source_path: str
+    commit_sha: str
+    import_result: BundleImportResponse
+
+
+class GitExportPrRequest(BaseModel):
+    branch_name: str | None = None
+    title: str | None = None
+    approved_only: bool = True
+    require_ci_gate: bool = True
+    dry_run: bool = True
+
+
+class GitExportPrFile(BaseModel):
+    locale: str
+    path: str
+    key_count: int
+    content: str
+
+
+class GitExportPrResponse(BaseModel):
+    repository: str
+    base_branch: str
+    head_branch: str
+    title: str
+    body: str
+    dry_run: bool
+    ci_gate_passed: bool
+    pr_url: str | None = None
+    files: list[GitExportPrFile]

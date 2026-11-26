@@ -1,12 +1,17 @@
 import type {
   AiTranslateResult,
   AuditEvent,
+  BackgroundJob,
   BatchTranslateResult,
   BundleFormat,
   BundleImportResult,
   CatalogEntry,
   CiGateResult,
+  DemoAccountInfo,
   ExportBundleResult,
+  GitExportPrResult,
+  GitIntegration,
+  GitPullResult,
   GlossaryTerm,
   HealthStatus,
   NuanceCheckResult,
@@ -20,7 +25,35 @@ import type {
   ReviewQueueItem,
   TmMatch,
   TmSegment,
+  TokenResponse,
+  User,
 } from '../types/api';
+
+const TOKEN_STORAGE_KEY = 'ai_l10n_access_token';
+let memoryToken: string | null = null;
+
+export function getAuthToken(): string | null {
+  if (memoryToken) return memoryToken;
+  try {
+    memoryToken = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    memoryToken = null;
+  }
+  return memoryToken;
+}
+
+export function setAuthToken(token: string | null): void {
+  memoryToken = token;
+  try {
+    if (token) {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
 
 export class ApiError extends Error {
   status: number;
@@ -31,26 +64,40 @@ export class ApiError extends Error {
   }
 }
 
+async function parseErrorResponse(response: Response): Promise<never> {
+  let message = `HTTP ${response.status}`;
+  try {
+    const payload = (await response.json()) as { detail?: string };
+    if (payload.detail) {
+      message = payload.detail;
+    }
+  } catch {
+    // Keep generic HTTP error text when body is empty or non-JSON
+  }
+  throw new ApiError(response.status, message);
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
+  const isFormData = init?.body instanceof FormData;
+  const headers: Record<string, string> = {};
+  if (!isFormData) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
   const response = await fetch(`/api/v1${path}`, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
     ...init,
+    headers: {
+      ...headers,
+      ...(init?.headers as Record<string, string> | undefined),
+    },
   });
 
   if (!response.ok) {
-    let message = `HTTP ${response.status}`;
-    try {
-      const payload = (await response.json()) as { detail?: string };
-      if (payload.detail) {
-        message = payload.detail;
-      }
-    } catch {
-      // Keep generic HTTP error text when body is empty or non-JSON
-    }
-    throw new ApiError(response.status, message);
+    return parseErrorResponse(response);
   }
 
   if (response.status === 204) {
@@ -68,6 +115,19 @@ export async function fetchHealth(): Promise<HealthStatus> {
 }
 
 export const apiClient = {
+  login: (email: string, password: string) =>
+    request<TokenResponse>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+  register: (payload: { email: string; full_name: string; password: string; role?: string }) =>
+    request<TokenResponse>('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getMe: () => request<User>('/auth/me'),
+  listDemoAccounts: () => request<DemoAccountInfo[]>('/auth/demo-accounts'),
+
   listProjects: () => request<Project[]>('/projects'),
   createProject: (payload: ProjectCreatePayload) =>
     request<Project>('/projects', { method: 'POST', body: JSON.stringify(payload) }),
@@ -107,6 +167,20 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  uploadBundle: (
+    projectId: string,
+    payload: { file: File; format?: BundleFormat; locale?: string; is_source: boolean },
+  ) => {
+    const form = new FormData();
+    form.append('file', payload.file);
+    if (payload.format) form.append('format', payload.format);
+    if (payload.locale) form.append('locale', payload.locale);
+    form.append('is_source', String(payload.is_source));
+    return request<BundleImportResult>(`/projects/${projectId}/catalogs/upload`, {
+      method: 'POST',
+      body: form,
+    });
+  },
   upsertTranslation: (
     projectId: string,
     sourceKeyId: string,
@@ -227,10 +301,13 @@ export const apiClient = {
       force_approve?: boolean;
     },
   ) =>
-    request<ReviewDecisionResult>(`/projects/${projectId}/review/translations/${translationId}/decision`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    request<ReviewDecisionResult>(
+      `/projects/${projectId}/review/translations/${translationId}/decision`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
   pseudoLocalize: (
     projectId: string,
     payload: {
@@ -276,4 +353,53 @@ export const apiClient = {
   },
   listAuditEvents: (projectId: string) =>
     request<AuditEvent[]>(`/projects/${projectId}/review/audit`),
+
+  listJobs: (projectId: string) => request<BackgroundJob[]>(`/projects/${projectId}/jobs`),
+  enqueueBatchJob: (projectId: string, payload: { locale: string; include_stale?: boolean }) =>
+    request<BackgroundJob>(`/projects/${projectId}/jobs/batch-translate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  enqueueQaJob: (projectId: string, payload: { locale?: string; include_nuance?: boolean }) =>
+    request<BackgroundJob>(`/projects/${projectId}/jobs/qa-scan`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getGitIntegration: (projectId: string) =>
+    request<GitIntegration | null>(`/projects/${projectId}/git`),
+  upsertGitIntegration: (
+    projectId: string,
+    payload: {
+      provider: 'github' | 'gitlab';
+      repository: string;
+      branch: string;
+      source_path: string;
+      target_path_template: string;
+      bundle_format: BundleFormat;
+    },
+  ) =>
+    request<GitIntegration>(`/projects/${projectId}/git`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  gitPull: (projectId: string, payload: { simulated_content?: string; commit_sha?: string }) =>
+    request<GitPullResult>(`/projects/${projectId}/git/pull`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  gitExportPr: (
+    projectId: string,
+    payload: {
+      branch_name?: string;
+      title?: string;
+      approved_only: boolean;
+      require_ci_gate: boolean;
+      dry_run: boolean;
+    },
+  ) =>
+    request<GitExportPrResult>(`/projects/${projectId}/git/export-pr`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

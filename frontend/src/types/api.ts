@@ -1,4 +1,11 @@
-export type BundleFormat = 'json' | 'po' | 'arb' | 'markdown';
+export type BundleFormat =
+  | 'json'
+  | 'po'
+  | 'arb'
+  | 'markdown'
+  | 'xliff'
+  | 'android_xml'
+  | 'ios_strings';
 export type TranslationStatus = 'missing' | 'draft' | 'in_review' | 'approved' | 'rejected';
 export type QaSeverity = 'error' | 'warning' | 'info';
 
@@ -9,6 +16,28 @@ export interface HealthStatus {
   version: string;
   environment: string;
   llm_provider: string;
+}
+
+export interface User {
+  id: string;
+  email: string;
+  full_name: string;
+  role: string;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface TokenResponse {
+  access_token: string;
+  token_type: string;
+  user: User;
+}
+
+export interface DemoAccountInfo {
+  email: string;
+  full_name: string;
+  role: string;
+  default_password: string;
 }
 
 export interface Project {
@@ -272,4 +301,61 @@ export interface AuditEvent {
   entity_id: string;
   details: Record<string, unknown>;
   created_at: string;
+}
+
+export interface BackgroundJob {
+  id: string;
+  project_id: string;
+  job_type: string;
+  status: string;
+  locale: string | null;
+  total_items: number;
+  processed_items: number;
+  result: Record<string, unknown>;
+  error_message: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GitIntegration {
+  id: string;
+  project_id: string;
+  provider: 'github' | 'gitlab';
+  repository: string;
+  branch: string;
+  source_path: string;
+  target_path_template: string;
+  bundle_format: BundleFormat;
+  last_synced_sha: string | null;
+  last_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GitPullResult {
+  repository: string;
+  branch: string;
+  source_path: string;
+  commit_sha: string;
+  import_result: BundleImportResult;
+}
+
+export interface GitExportPrFile {
+  locale: string;
+  path: string;
+  key_count: number;
+  content: string;
+}
+
+export interface GitExportPrResult {
+  repository: string;
+  base_branch: string;
+  head_branch: string;
+  title: string;
+  body: string;
+  dry_run: boolean;
+  ci_gate_passed: boolean;
+  pr_url: string | null;
+  files: GitExportPrFile[];
 }

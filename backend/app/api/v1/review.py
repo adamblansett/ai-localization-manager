@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_current_user, require_roles
 from app.api.v1.helpers import (
     get_project_or_404,
     load_project_glossary,
@@ -12,10 +13,16 @@ from app.api.v1.helpers import (
     to_parity_read,
     to_translation_read,
 )
-from app.catalogs.formats import BundleFormat, ParsedBundleEntry, serialize_bundle
+from app.catalogs.formats import (
+    BundleFormat,
+    ParsedBundleEntry,
+    bundle_extension,
+    serialize_bundle,
+)
 from app.core.config import Settings
+from app.core.security import APPROVER_ROLES, EDITOR_ROLES
 from app.db.session import get_app_settings, get_db
-from app.models.localization import AuditEvent, QaFinding, SourceKey, TranslationEntry
+from app.models.localization import AuditEvent, QaFinding, SourceKey, TranslationEntry, User
 from app.review.pseudo import pseudo_localize_text
 from app.review.service import evaluate_ci_gate, record_audit_event, sync_translation_qa
 from app.schemas.localization import (
@@ -41,6 +48,7 @@ async def list_review_queue(
     project_id: str,
     locale: str | None = Query(default=None),
     include_approved: bool = False,
+    _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> list[ReviewQueueItemRead]:
     """Return translations awaiting linguist verification and sign-off."""
@@ -106,6 +114,7 @@ async def submit_review_decision(
     project_id: str,
     translation_id: str,
     payload: ReviewDecisionRequest,
+    current_user: User = Depends(require_roles(*APPROVER_ROLES)),
     session: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> ReviewDecisionResponse:
@@ -159,7 +168,7 @@ async def submit_review_decision(
             )
 
     tr.status = payload.decision
-    tr.reviewer = payload.reviewer.strip()
+    tr.reviewer = f"{current_user.full_name} ({current_user.email})"
     tr.review_comment = payload.comment.strip() or None
     tr.reviewed_at = datetime.now(UTC)
 
@@ -181,7 +190,7 @@ async def submit_review_decision(
     audit_event = await record_audit_event(
         session,
         project_id=project.id,
-        actor=tr.reviewer,
+        actor=current_user.email,
         action=f"translation.{payload.decision}",
         entity_type="translation",
         entity_id=tr.id,
@@ -207,6 +216,7 @@ async def submit_review_decision(
 async def pseudo_localize_project(
     project_id: str,
     payload: PseudoLocalizeRequest,
+    _: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
 ) -> PseudoLocalizeResponse:
     """Preview pseudo-localized text or serialize the project's source bundle."""
@@ -260,6 +270,7 @@ async def pseudo_localize_project(
 async def run_ci_gate(
     project_id: str,
     payload: CiGateRequest,
+    _: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
 ) -> CiGateResponse:
     """Evaluate missing-key, staleness, QA error, and approval thresholds for CI pipelines."""
@@ -328,6 +339,7 @@ async def export_bundle(
     format: BundleFormatLiteral = Query(default="json"),
     approved_only: bool = Query(default=False),
     pseudo_mode: Literal["accented", "rtl_mirror"] | None = Query(default=None),
+    current_user: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
 ) -> ExportBundleResponse:
     """Export localized (or pseudo-localized) resource bundle in JSON, PO, ARB, or Markdown."""
@@ -385,8 +397,7 @@ async def export_bundle(
             )
         )
 
-    ext_map = {"json": "json", "po": "po", "arb": "arb", "markdown": "md"}
-    ext = ext_map[format]
+    ext = bundle_extension(format)
     target_tag = f"pseudo-{pseudo_mode}" if pseudo_mode else locale
     content = serialize_bundle(entries, format, target_tag)
     filename = f"{project.slug}.{target_tag}.{ext}"
@@ -394,7 +405,7 @@ async def export_bundle(
     await record_audit_event(
         session,
         project_id=project.id,
-        actor="release-pipeline",
+        actor=current_user.email,
         action="bundle.exported",
         entity_type="export",
         entity_id=project.id,
@@ -424,6 +435,7 @@ async def export_bundle(
 async def list_audit_events(
     project_id: str,
     limit: int = Query(default=50, ge=1, le=200),
+    _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> list[AuditEventRead]:
     """List immutable audit events for the project newest-first."""

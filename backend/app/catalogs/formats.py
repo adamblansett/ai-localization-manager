@@ -1,11 +1,68 @@
 import json
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
+from xml.sax.saxutils import escape as xml_escape
 
-BundleFormat = Literal["json", "po", "arb", "markdown"]
+BundleFormat = Literal[
+    "json",
+    "po",
+    "arb",
+    "markdown",
+    "xliff",
+    "android_xml",
+    "ios_strings",
+]
 
-_SUPPORTED_FORMATS: set[str] = {"json", "po", "arb", "markdown"}
+_SUPPORTED_FORMATS: set[str] = {
+    "json",
+    "po",
+    "arb",
+    "markdown",
+    "xliff",
+    "android_xml",
+    "ios_strings",
+}
+
+_FORMAT_EXTENSIONS: dict[str, str] = {
+    "json": "json",
+    "po": "po",
+    "arb": "arb",
+    "markdown": "md",
+    "xliff": "xlf",
+    "android_xml": "xml",
+    "ios_strings": "strings",
+}
+
+
+def bundle_extension(fmt: BundleFormat) -> str:
+    """Return canonical file extension for a supported localization bundle format."""
+    return _FORMAT_EXTENSIONS.get(fmt, "txt")
+
+
+def detect_format_from_filename(filename: str) -> BundleFormat:
+    """Infer bundle format from uploaded filename extension."""
+    suffix = Path(filename).suffix.lower()
+    mapping: dict[str, BundleFormat] = {
+        ".json": "json",
+        ".po": "po",
+        ".pot": "po",
+        ".arb": "arb",
+        ".md": "markdown",
+        ".markdown": "markdown",
+        ".xlf": "xliff",
+        ".xliff": "xliff",
+        ".xml": "android_xml",
+        ".strings": "ios_strings",
+    }
+    if suffix not in mapping:
+        raise ValueError(
+            f"Unsupported bundle file extension '{suffix or '<none>'}'. "
+            "Supported: .json, .po, .arb, .md, .xlf/.xliff, .xml, .strings."
+        )
+    return mapping[suffix]
 
 
 @dataclass
@@ -417,8 +474,224 @@ def _serialize_markdown(entries: list[ParsedBundleEntry]) -> str:
     return "\n\n".join(sections) + ("\n" if sections else "")
 
 
+def _parse_xml_safe(content: str, label: str) -> ET.Element:
+    upper = content.upper()
+    if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
+        raise ValueError(f"{label} bundle cannot contain DOCTYPE or ENTITY declarations.")
+    try:
+        return ET.fromstring(content)
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid {label} XML: {exc}") from exc
+
+
+def _local_tag(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _inner_text(elem: ET.Element | None) -> str:
+    if elem is None:
+        return ""
+    return "".join(elem.itertext())
+
+
+def _parse_xliff(content: str) -> list[ParsedBundleEntry]:
+    root = _parse_xml_safe(content, "XLIFF")
+    if _local_tag(root.tag) != "xliff":
+        raise ValueError("XLIFF root element must be <xliff>.")
+
+    entries: list[ParsedBundleEntry] = []
+    # Support both XLIFF 2.0 (<unit><segment><source>/<target>) and 1.2 (<trans-unit>)
+    for elem in root.iter():
+        tag = _local_tag(elem.tag)
+        if tag == "unit":
+            unit_id = (elem.attrib.get("id") or "").strip()
+            if not unit_id:
+                continue
+            notes = [
+                _inner_text(n).strip()
+                for n in elem.iter()
+                if _local_tag(n.tag) == "note" and _inner_text(n).strip()
+            ]
+            segments = [child for child in elem if _local_tag(child.tag) == "segment"]
+            for seg_idx, seg in enumerate(segments):
+                src_el = next((c for c in seg if _local_tag(c.tag) == "source"), None)
+                tgt_el = next((c for c in seg if _local_tag(c.tag) == "target"), None)
+                src_txt = _inner_text(src_el)
+                tgt_txt = _inner_text(tgt_el)
+                seg_id = seg.attrib.get("id") or seg_idx
+                key = unit_id if len(segments) == 1 else f"{unit_id}.{seg_id}"
+                entries.append(
+                    ParsedBundleEntry(
+                        key_name=key,
+                        text=tgt_txt if tgt_txt != "" else src_txt,
+                        context="\n".join(notes) or None,
+                        metadata={"xliff_source": src_txt, "xliff_version": "2.0"},
+                    )
+                )
+        elif tag == "trans-unit":
+            unit_id = (elem.attrib.get("id") or "").strip()
+            if not unit_id:
+                continue
+            src_el = next((c for c in elem if _local_tag(c.tag) == "source"), None)
+            tgt_el = next((c for c in elem if _local_tag(c.tag) == "target"), None)
+            note_el = next((c for c in elem if _local_tag(c.tag) == "note"), None)
+            src_txt = _inner_text(src_el)
+            tgt_txt = _inner_text(tgt_el)
+            entries.append(
+                ParsedBundleEntry(
+                    key_name=unit_id,
+                    text=tgt_txt if tgt_txt != "" else src_txt,
+                    context=_inner_text(note_el).strip() or None,
+                    metadata={"xliff_source": src_txt, "xliff_version": "1.2"},
+                )
+            )
+    return entries
+
+
+def _serialize_xliff(entries: list[ParsedBundleEntry], locale: str) -> str:
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            '<xliff version="2.0" xmlns="urn:oasis:names:tc:xliff:document:2.0" '
+            f'srcLang="en-US" trgLang="{xml_escape(locale)}">'
+        ),
+        '  <file id="f1">',
+    ]
+    for entry in entries:
+        src_txt = str(
+            entry.metadata.get("xliff_source")
+            or entry.metadata.get("source_text")
+            or entry.text
+        )
+        lines.append(f'    <unit id="{xml_escape(entry.key_name)}">')
+        if entry.context:
+            lines.append("      <notes>")
+            lines.append(f"        <note>{xml_escape(entry.context)}</note>")
+            lines.append("      </notes>")
+        lines.append("      <segment>")
+        lines.append(f"        <source>{xml_escape(src_txt)}</source>")
+        lines.append(f"        <target>{xml_escape(entry.text)}</target>")
+        lines.append("      </segment>")
+        lines.append("    </unit>")
+    lines.extend(["  </file>", "</xliff>", ""])
+    return "\n".join(lines)
+
+
+def _unescape_android(value: str) -> str:
+    return value.replace("\\'", "'").replace('\\"', '"').replace("\\n", "\n")
+
+
+def _escape_android(value: str) -> str:
+    return (
+        xml_escape(value)
+        .replace("'", "\\'")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+    )
+
+
+def _parse_android_xml(content: str) -> list[ParsedBundleEntry]:
+    root = _parse_xml_safe(content, "Android strings.xml")
+    if _local_tag(root.tag) != "resources":
+        raise ValueError("Android XML root element must be <resources>.")
+    entries: list[ParsedBundleEntry] = []
+    for child in root:
+        if _local_tag(child.tag) != "string":
+            continue
+        name = (child.attrib.get("name") or "").strip()
+        if not name:
+            continue
+        raw_text = _unescape_android(_inner_text(child))
+        entries.append(
+            ParsedBundleEntry(
+                key_name=name,
+                text=raw_text,
+                metadata={"translatable": child.attrib.get("translatable", "true")},
+            )
+        )
+    return entries
+
+
+def _serialize_android_xml(entries: list[ParsedBundleEntry]) -> str:
+    lines = ['<?xml version="1.0" encoding="utf-8"?>', "<resources>"]
+    for entry in entries:
+        if entry.context:
+            lines.append(f"    <!-- {xml_escape(entry.context)} -->")
+        escaped_key = xml_escape(entry.key_name)
+        escaped_val = _escape_android(entry.text)
+        lines.append(f'    <string name="{escaped_key}">{escaped_val}</string>')
+    lines.extend(["</resources>", ""])
+    return "\n".join(lines)
+
+
+_IOS_STRINGS_LINE_RE = re.compile(
+    r'^"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)";\s*$'
+)
+
+
+def _parse_ios_strings(content: str) -> list[ParsedBundleEntry]:
+    entries: list[ParsedBundleEntry] = []
+    pending_comments: list[str] = []
+    in_block_comment = False
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if in_block_comment:
+            end_idx = line.find("*/")
+            if end_idx != -1:
+                comment_part = line[:end_idx].strip()
+                if comment_part:
+                    pending_comments.append(comment_part)
+                in_block_comment = False
+            else:
+                pending_comments.append(line)
+            continue
+        if line.startswith("/*"):
+            end_idx = line.find("*/", 2)
+            if end_idx != -1:
+                comment_part = line[2:end_idx].strip()
+                if comment_part:
+                    pending_comments.append(comment_part)
+            else:
+                comment_part = line[2:].strip()
+                if comment_part:
+                    pending_comments.append(comment_part)
+                in_block_comment = True
+            continue
+        if line.startswith("//"):
+            pending_comments.append(line[2:].strip())
+            continue
+
+        match = _IOS_STRINGS_LINE_RE.match(line)
+        if not match:
+            raise ValueError(f"Malformed iOS .strings entry: {raw_line}")
+        key = _unescape_po_string(match.group(1))
+        val = _unescape_po_string(match.group(2))
+        ctx = "\n".join(pending_comments).strip() or None
+        pending_comments = []
+        entries.append(ParsedBundleEntry(key_name=key, text=val, context=ctx))
+
+    return entries
+
+
+def _serialize_ios_strings(entries: list[ParsedBundleEntry]) -> str:
+    blocks: list[str] = []
+    for entry in entries:
+        lines: list[str] = []
+        if entry.context:
+            clean_ctx = entry.context.replace("*/", "* /")
+            lines.append(f"/* {clean_ctx} */")
+        lines.append(
+            f'"{_escape_po_string(entry.key_name)}" = "{_escape_po_string(entry.text)}";'
+        )
+        blocks.append("\n".join(lines))
+    return "\n".join(blocks) + ("\n" if blocks else "")
+
+
 def parse_bundle(content: str, fmt: BundleFormat) -> list[ParsedBundleEntry]:
-    """Parse a JSON, PO, ARB, or Markdown localization bundle into entries."""
+    """Parse a JSON, PO, ARB, Markdown, XLIFF, Android XML, or iOS .strings bundle."""
     normalized = fmt.strip().lower()
     if normalized not in _SUPPORTED_FORMATS:
         raise ValueError(f"Unsupported bundle format: {fmt}")
@@ -440,6 +713,15 @@ def parse_bundle(content: str, fmt: BundleFormat) -> list[ParsedBundleEntry]:
     if normalized == "arb":
         return _parse_arb(content)
 
+    if normalized == "xliff":
+        return _parse_xliff(content)
+
+    if normalized == "android_xml":
+        return _parse_android_xml(content)
+
+    if normalized == "ios_strings":
+        return _parse_ios_strings(content)
+
     return _parse_markdown(content)
 
 
@@ -448,7 +730,7 @@ def serialize_bundle(
     fmt: BundleFormat,
     locale: str,
 ) -> str:
-    """Serialize localization entries back into JSON, PO, ARB, or Markdown."""
+    """Serialize localization entries into JSON, PO, ARB, Markdown, XLIFF, Android, or iOS."""
     normalized = fmt.strip().lower()
     if normalized not in _SUPPORTED_FORMATS:
         raise ValueError(f"Unsupported bundle format: {fmt}")
@@ -459,4 +741,10 @@ def serialize_bundle(
         return _serialize_po(entries, locale)
     if normalized == "arb":
         return _serialize_arb(entries, locale)
+    if normalized == "xliff":
+        return _serialize_xliff(entries, locale)
+    if normalized == "android_xml":
+        return _serialize_android_xml(entries)
+    if normalized == "ios_strings":
+        return _serialize_ios_strings(entries)
     return _serialize_markdown(entries)

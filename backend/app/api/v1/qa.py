@@ -2,11 +2,14 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_current_user, require_roles
 from app.api.v1.helpers import get_project_or_404, load_project_glossary, to_finding_read
 from app.core.config import Settings
+from app.core.rate_limit import rate_limit_llm
+from app.core.security import EDITOR_ROLES
 from app.db.session import get_app_settings, get_db
 from app.llm.router import LlmLocalizationRouter
-from app.models.localization import QaFinding, SourceKey, TranslationEntry
+from app.models.localization import QaFinding, SourceKey, TranslationEntry, User
 from app.qa_checks.engine import run_deterministic_qa
 from app.qa_checks.nuance import run_cultural_nuance_checks
 from app.review.service import record_audit_event, sync_translation_qa
@@ -26,6 +29,7 @@ router = APIRouter(prefix="/projects/{project_id}/qa", tags=["qa"])
 async def run_project_qa(
     project_id: str,
     payload: QaRunRequest,
+    current_user: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
 ) -> QaRunResponse:
     """Execute deterministic QA, glossary enforcement, and cultural nuance checks."""
@@ -75,7 +79,7 @@ async def run_project_qa(
     await record_audit_event(
         session,
         project_id=project.id,
-        actor=payload.actor,
+        actor=current_user.email,
         action="qa.executed",
         entity_type="project",
         entity_id=project.id,
@@ -106,6 +110,7 @@ async def list_qa_findings(
     severity: str | None = Query(default=None),
     category: str | None = Query(default=None),
     resolved: bool = False,
+    _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> list[QaFindingRead]:
     """List persisted QA and cultural nuance findings with optional filters."""
@@ -139,6 +144,8 @@ async def list_qa_findings(
 async def nuance_check(
     project_id: str,
     payload: NuanceCheckRequest,
+    _: None = Depends(rate_limit_llm),
+    _user: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> NuanceCheckResponse:

@@ -1,8 +1,17 @@
-import { useState, type FormEvent } from 'react';
-import { AlertCircle, AlertTriangle, Check, Search, Sparkles, Upload } from 'lucide-react';
+import { useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  Clock,
+  Search,
+  Sparkles,
+  Upload,
+} from 'lucide-react';
 import { apiClient } from '../api/client';
 import type {
   AiTranslateResult,
+  BackgroundJob,
   BundleFormat,
   BundleImportResult,
   CatalogEntry,
@@ -15,6 +24,7 @@ interface AssetSyncTabProps {
   selectedLocale: string;
   paritySummary: LocaleParity | null;
   entries: CatalogEntry[];
+  jobs: BackgroundJob[];
   onRefresh: () => Promise<void>;
 }
 
@@ -56,6 +66,25 @@ title: "Localization Release Notes"
 
 Verify all {locale} bundles pass missing-key checks before tagging.
 `,
+  xliff: `<?xml version="1.0" encoding="UTF-8"?>
+<xliff version="2.0" xmlns="urn:oasis:names:tc:xliff:document:2.0" srcLang="en-US" trgLang="es-MX">
+  <file id="f1">
+    <unit id="checkout.submit">
+      <segment>
+        <source>Complete checkout for {total}</source>
+      </segment>
+    </unit>
+  </file>
+</xliff>
+`,
+  android_xml: `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mobile_push_opt_in">Enable push alerts for {workspace}</string>
+</resources>
+`,
+  ios_strings: `/* Onboarding prompt */
+"ios_welcome_cta" = "Continue in Antigravity";
+`,
 };
 
 const RTL_PREFIXES = ['ar', 'he', 'fa', 'ur'];
@@ -65,6 +94,7 @@ export function AssetSyncTab({
   selectedLocale,
   paritySummary,
   entries,
+  jobs,
   onRefresh,
 }: AssetSyncTabProps) {
   const [showImporter, setShowImporter] = useState(false);
@@ -184,6 +214,46 @@ export function AssetSyncTab({
     }
   }
 
+  async function handleFileUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImporting(true);
+    setImportError(null);
+    try {
+      const res = await apiClient.uploadBundle(project.id, {
+        file,
+        locale: isSourceImport ? project.source_locale : selectedLocale,
+        is_source: isSourceImport,
+      });
+      setImportResult(res);
+      await onRefresh();
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'File upload failed');
+    } finally {
+      setImporting(false);
+      e.target.value = '';
+    }
+  }
+
+  async function handleEnqueueBatchJob() {
+    setBatchBusy(true);
+    setActionBanner(null);
+    try {
+      const job = await apiClient.enqueueBatchJob(project.id, {
+        locale: selectedLocale,
+        include_stale: false,
+      });
+      setActionBanner(
+        `Background AI job ${job.status}: processed ${job.processed_items}/${job.total_items} key(s) for ${selectedLocale}.`,
+      );
+      await onRefresh();
+    } catch (err) {
+      setActionBanner(err instanceof Error ? err.message : 'Background job failed');
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
@@ -226,11 +296,10 @@ export function AssetSyncTab({
               Multi-Format Asset Sync & Bundle Importer
             </h3>
             <p className="text-xs text-slate-500">
-              Import JSON, PO, ARB, or Markdown catalogs with automatic SHA-256 key-diff and stale
-              detection.
+              Import or upload JSON, PO, ARB, Markdown, XLIFF, Android XML, or iOS .strings bundles.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => void handleBatchAiMissing()}
@@ -242,6 +311,15 @@ export function AssetSyncTab({
             </button>
             <button
               type="button"
+              onClick={() => void handleEnqueueBatchJob()}
+              disabled={batchBusy}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+            >
+              <Clock className="h-3.5 w-3.5" />
+              Run Async Job
+            </button>
+            <button
+              type="button"
               onClick={() => setShowImporter((prev) => !prev)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
@@ -250,6 +328,21 @@ export function AssetSyncTab({
             </button>
           </div>
         </div>
+
+        {jobs.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5 text-[11px] text-slate-600">
+            <span className="font-semibold text-slate-700">Recent Jobs:</span>
+            {jobs.slice(0, 3).map((job) => (
+              <span
+                key={job.id}
+                className="rounded-full bg-slate-100 px-2.5 py-0.5 font-medium text-slate-700"
+              >
+                {job.job_type} ({job.locale ?? 'all'}): {job.status} {job.processed_items}/
+                {job.total_items}
+              </span>
+            ))}
+          </div>
+        )}
 
         {showImporter && (
           <form onSubmit={handleImport} className="mt-4 space-y-3 border-t border-slate-100 pt-4">
@@ -270,6 +363,9 @@ export function AssetSyncTab({
                   <option value="po">PO (Gettext)</option>
                   <option value="arb">ARB (Flutter)</option>
                   <option value="markdown">Markdown</option>
+                  <option value="xliff">XLIFF 2.0</option>
+                  <option value="android_xml">Android XML</option>
+                  <option value="ios_strings">iOS .strings</option>
                 </select>
               </label>
 
@@ -288,6 +384,17 @@ export function AssetSyncTab({
                   onChange={() => setIsSourceImport(false)}
                 />
                 Target ({selectedLocale})
+              </label>
+
+              <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100">
+                Upload File
+                <input
+                  aria-label="Upload Bundle File"
+                  type="file"
+                  accept=".json,.po,.pot,.arb,.md,.markdown,.xlf,.xliff,.xml,.strings"
+                  onChange={(e) => void handleFileUpload(e)}
+                  className="sr-only"
+                />
               </label>
 
               <button

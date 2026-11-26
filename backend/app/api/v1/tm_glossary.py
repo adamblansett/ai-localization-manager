@@ -2,10 +2,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_current_user, require_roles
 from app.api.v1.helpers import get_project_or_404
 from app.core.config import Settings
+from app.core.security import EDITOR_ROLES
 from app.db.session import get_app_settings, get_db
-from app.models.localization import GlossaryTerm, TmSegment
+from app.models.localization import GlossaryTerm, TmSegment, User
 from app.review.service import record_audit_event
 from app.schemas.localization import (
     GlossaryTermCreate,
@@ -54,6 +56,7 @@ def _to_glossary_read(term: GlossaryTerm) -> GlossaryTermRead:
 async def list_tm_segments(
     project_id: str,
     locale: str | None = Query(default=None),
+    _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> list[TmSegmentRead]:
     """List Translation Memory segments for a project."""
@@ -70,6 +73,7 @@ async def list_tm_segments(
 async def create_tm_segment(
     project_id: str,
     payload: TmSegmentCreate,
+    current_user: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> TmSegmentRead:
@@ -89,7 +93,7 @@ async def create_tm_segment(
     await record_audit_event(
         session,
         project_id=project.id,
-        actor="linguist",
+        actor=current_user.email,
         action="tm.upserted",
         entity_type="tm_segment",
         entity_id=seg.id,
@@ -104,6 +108,7 @@ async def create_tm_segment(
 async def delete_tm_segment(
     project_id: str,
     segment_id: str,
+    _: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
 ) -> None:
     """Remove a Translation Memory segment."""
@@ -126,6 +131,7 @@ async def delete_tm_segment(
 async def search_tm(
     project_id: str,
     payload: TmSearchRequest,
+    _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> list[TmMatchRead]:
@@ -158,6 +164,7 @@ async def search_tm(
 async def list_glossary_terms(
     project_id: str,
     locale: str | None = Query(default=None),
+    _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> list[GlossaryTermRead]:
     """List controlled terminology and do-not-translate rules for a project."""
@@ -182,6 +189,7 @@ async def list_glossary_terms(
 async def create_glossary_term(
     project_id: str,
     payload: GlossaryTermCreate,
+    current_user: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
 ) -> GlossaryTermRead:
     """Create a glossary terminology or do-not-translate rule."""
@@ -206,7 +214,7 @@ async def create_glossary_term(
     await record_audit_event(
         session,
         project_id=project.id,
-        actor="terminologist",
+        actor=current_user.email,
         action="glossary.created",
         entity_type="glossary_term",
         entity_id=term.id,
@@ -225,6 +233,7 @@ async def create_glossary_term(
 async def delete_glossary_term(
     project_id: str,
     term_id: str,
+    _: User = Depends(require_roles(*EDITOR_ROLES)),
     session: AsyncSession = Depends(get_db),
 ) -> None:
     """Delete a glossary term rule."""

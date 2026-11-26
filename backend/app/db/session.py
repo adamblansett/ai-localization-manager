@@ -58,6 +58,15 @@ def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessi
     )
 
 
+def build_worker_session_factory(
+    settings: Settings | None = None,
+) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
+    """Create an isolated NullPool engine and session factory for Celery worker tasks."""
+    cfg = settings or get_settings()
+    engine = create_async_engine_from_url(cfg.database_url, use_null_pool=True)
+    return engine, create_session_factory(engine)
+
+
 async def init_db(engine: AsyncEngine) -> None:
     """Initialize database schema (and pgvector extension on PostgreSQL)."""
     import app.models  # noqa: F401

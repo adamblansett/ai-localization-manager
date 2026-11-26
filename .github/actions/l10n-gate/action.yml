@@ -1,0 +1,29 @@
+name: "AI Localization CI Gate"
+description: "Fail CI builds when localization keys are missing, stale, unapproved, or have QA errors."
+inputs:
+  api-url:
+    description: "Base URL of the AI Localization Manager API"
+    required: true
+  project-id:
+    description: "Localization project UUID"
+    required: true
+  token:
+    description: "Bearer JWT token"
+    required: true
+  require-approved:
+    description: "Require linguist approval for all target keys"
+    required: false
+    default: "false"
+runs:
+  using: "composite"
+  steps:
+    - name: Run L10n CI Gate
+      shell: bash
+      run: |
+        RESPONSE=$(curl -fsS -X POST "${{ inputs.api-url }}/api/v1/projects/${{ inputs.project-id }}/review/ci-gate" \
+          -H "Authorization: Bearer ${{ inputs.token }}" \
+          -H "Content-Type: application/json" \
+          -d "{\"fail_on_missing\":true,\"fail_on_stale\":true,\"fail_on_qa_errors\":true,\"require_approved\":${{ inputs.require-approved }}}")
+        echo "$RESPONSE"
+        EXIT_CODE=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["exit_code"])' <<< "$RESPONSE")
+        exit "$EXIT_CODE"

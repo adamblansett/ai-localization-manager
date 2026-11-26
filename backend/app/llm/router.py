@@ -8,6 +8,7 @@ import httpx
 import structlog
 
 from app.core.config import Settings
+from app.core.metrics import metrics_registry
 from app.llm.pii import redact_pii, restore_pii
 from app.models.localization import GlossaryTerm
 from app.tm_glossary.service import TmMatchResult
@@ -580,6 +581,7 @@ class LlmLocalizationRouter:
 
         if tm_matches and tm_matches[0].similarity_score >= 0.99:
             exact = tm_matches[0]
+            metrics_registry.record_llm_call(provider="tm_exact", task_kind="translate")
             return TranslationSuggestion(
                 translated_text=exact.target_text,
                 provider_used="tm_exact",
@@ -587,14 +589,16 @@ class LlmLocalizationRouter:
                 cultural_notes=["Exact Translation Memory match reused (100%)."],
             )
 
+        result: TranslationSuggestion | None = None
         for provider in self._provider_chain():
             if provider == "mock":
-                return self._mock_translate(
+                result = self._mock_translate(
                     source_text, target_locale, applicable_glossary, tm_matches
                 )
+                break
             if provider == "ollama":
                 try:
-                    return await self._call_ollama_translate(
+                    result = await self._call_ollama_translate(
                         source_text=source_text,
                         source_locale=source_locale,
                         target_locale=target_locale,
@@ -602,12 +606,13 @@ class LlmLocalizationRouter:
                         glossary_terms=applicable_glossary,
                         tm_matches=tm_matches,
                     )
+                    break
                 except Exception as exc:  # pragma: no cover - network fallback
                     logger.warning("ollama_fallback", error=str(exc))
                     continue
             if provider == "gemini":
                 try:
-                    return await self._call_gemini_translate(
+                    result = await self._call_gemini_translate(
                         source_text=source_text,
                         source_locale=source_locale,
                         target_locale=target_locale,
@@ -615,13 +620,22 @@ class LlmLocalizationRouter:
                         glossary_terms=applicable_glossary,
                         tm_matches=tm_matches,
                     )
+                    break
                 except Exception as exc:
                     logger.warning("gemini_fallback", error=str(exc))
                     continue
 
-        return self._mock_translate(
-            source_text, target_locale, applicable_glossary, tm_matches
-        )
+        if result is None:
+            result = self._mock_translate(
+                source_text, target_locale, applicable_glossary, tm_matches
+            )
+
+        metrics_registry.record_llm_call(provider=result.provider_used, task_kind="translate")
+        if result.pii_redacted_count > 0:
+            metrics_registry.record_pii_redactions(
+                result.pii_redacted_types, result.pii_redacted_count
+            )
+        return result
 
     async def advise_cultural_nuance(
         self,

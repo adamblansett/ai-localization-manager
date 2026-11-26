@@ -12,6 +12,7 @@ from app.catalogs.diff import (
     compute_text_hash,
     extract_placeholders,
 )
+from app.core.metrics import metrics_registry
 from app.models.localization import (
     AuditEvent,
     GlossaryTerm,
@@ -113,6 +114,8 @@ async def sync_translation_qa(
         session.add(finding)
         persisted.append(finding)
 
+    if persisted:
+        metrics_registry.record_qa_findings([f.severity for f in persisted])
     await session.flush()
     return persisted
 

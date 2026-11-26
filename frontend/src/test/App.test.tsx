@@ -1,13 +1,15 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setAuthToken } from '../api/client';
 import App from '../App';
 
 describe('AI Content Localization & Translation Manager starter workspace', () => {
   afterEach(() => {
+    setAuthToken(null);
     vi.unstubAllGlobals();
   });
 
-  it('renders planned capabilities and live API health status', async () => {
+  it('renders planned capabilities, AuthGate, and live API health status', async () => {
     const mockFetch = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === '/api/v1/health') {
@@ -22,6 +24,20 @@ describe('AI Content Localization & Translation Manager starter workspace', () =
             environment: 'test',
             llm_provider: 'mock',
           }),
+        };
+      }
+      if (url === '/api/v1/auth/demo-accounts') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              email: 'linguist@l10n.local',
+              full_name: 'Elena Vance',
+              role: 'linguist',
+              default_password: 'ChangeMe123!',
+            },
+          ],
         };
       }
       return {
@@ -42,6 +58,7 @@ describe('AI Content Localization & Translation Manager starter workspace', () =
     });
     expect(mockFetch).toHaveBeenCalledWith('/api/v1/health');
     expect(screen.getByText('Multi-Locale Asset Sync')).toBeInTheDocument();
+    expect(screen.getByText('Elena Vance')).toBeInTheDocument();
   });
 
   it('shows offline starter preview when health check fails', async () => {
