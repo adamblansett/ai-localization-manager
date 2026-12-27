@@ -220,8 +220,11 @@ class GlossaryTerm(Base):
     project: Mapped["Project"] = relationship(back_populates="glossary_terms")
 
 
+AUDIT_GENESIS_HASH = "0" * 64
+
+
 class AuditEvent(Base):
-    """Immutable audit log capturing imports, AI drafts, QA scans, and human sign-offs."""
+    """Immutable SHA-256 hash-chained audit log capturing imports, drafts, QA, and sign-offs."""
 
     __tablename__ = "audit_events"
 
@@ -236,6 +239,11 @@ class AuditEvent(Base):
     details_json: Mapped[dict[str, Any]] = mapped_column(
         JSONBCompat, default=dict, nullable=False
     )
+    chain_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False, index=True)
+    previous_hash: Mapped[str] = mapped_column(
+        String(64), default=AUDIT_GENESIS_HASH, nullable=False
+    )
+    entry_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False, index=True
     )

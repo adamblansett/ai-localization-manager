@@ -16,6 +16,7 @@ async def test_health_and_readiness_endpoints() -> None:
             assert data["status"] == "ok"
             assert data["service"] == "ai-localization-manager"
             assert data["app_name"] == "AI Content Localization & Translation Manager"
+            assert data["version"] == "1.1.0"
             assert response.headers["x-content-type-options"] == "nosniff"
             assert response.headers["x-frame-options"] == "DENY"
 
