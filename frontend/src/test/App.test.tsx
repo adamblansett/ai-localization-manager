@@ -20,7 +20,7 @@ describe('AI Content Localization & Translation Manager starter workspace', () =
             status: 'ok',
             service: 'ai-localization-manager',
             app_name: 'AI Content Localization & Translation Manager',
-            version: '0.1.0',
+            version: '1.1.0',
             environment: 'test',
             llm_provider: 'mock',
           }),

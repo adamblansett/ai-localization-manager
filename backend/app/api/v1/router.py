@@ -10,6 +10,7 @@ from app.api.v1.projects import router as projects_router
 from app.api.v1.qa import router as qa_router
 from app.api.v1.review import router as review_router
 from app.api.v1.tm_glossary import router as tm_glossary_router
+from app.api.v1.workers import router as workers_router
 
 api_v1_router = APIRouter()
 api_v1_router.include_router(health_router)
@@ -22,3 +23,4 @@ api_v1_router.include_router(qa_router)
 api_v1_router.include_router(review_router)
 api_v1_router.include_router(jobs_router)
 api_v1_router.include_router(git_sync_router)
+api_v1_router.include_router(workers_router)

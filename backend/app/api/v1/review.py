@@ -24,8 +24,14 @@ from app.core.security import APPROVER_ROLES, EDITOR_ROLES
 from app.db.session import get_app_settings, get_db
 from app.models.localization import AuditEvent, QaFinding, SourceKey, TranslationEntry, User
 from app.review.pseudo import pseudo_localize_text
-from app.review.service import evaluate_ci_gate, record_audit_event, sync_translation_qa
+from app.review.service import (
+    evaluate_ci_gate,
+    record_audit_event,
+    sync_translation_qa,
+    verify_audit_chain,
+)
 from app.schemas.localization import (
+    AuditChainVerificationRead,
     AuditEventRead,
     BundleFormatLiteral,
     CiGateBlockingIssue,
@@ -438,13 +444,13 @@ async def list_audit_events(
     _: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ) -> list[AuditEventRead]:
-    """List immutable audit events for the project newest-first."""
+    """List immutable SHA-256 hash-chained audit events for the project newest-first."""
     project = await get_project_or_404(session, project_id)
     rows = (
         await session.execute(
             select(AuditEvent)
             .where(AuditEvent.project_id == project.id)
-            .order_by(AuditEvent.created_at.desc())
+            .order_by(AuditEvent.chain_index.desc(), AuditEvent.created_at.desc())
             .limit(limit)
         )
     ).scalars()
@@ -457,7 +463,30 @@ async def list_audit_events(
             entity_type=ev.entity_type,
             entity_id=ev.entity_id,
             details=dict(ev.details_json or {}),
+            chain_index=ev.chain_index,
+            previous_hash=ev.previous_hash,
+            entry_hash=ev.entry_hash,
             created_at=ev.created_at,
         )
         for ev in rows
     ]
+
+
+@router.get("/audit/verify", response_model=AuditChainVerificationRead)
+async def verify_project_audit_chain(
+    project_id: str,
+    _: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+) -> AuditChainVerificationRead:
+    """Verify SHA-256 hash-chain integrity across all persisted audit events."""
+    await get_project_or_404(session, project_id)
+    result = await verify_audit_chain(session)
+    return AuditChainVerificationRead(
+        valid=result.valid,
+        total_events=result.total_events,
+        verified_events=result.verified_events,
+        head_hash=result.head_hash,
+        broken_at_index=result.broken_at_index,
+        broken_event_id=result.broken_event_id,
+        reason=result.reason,
+    )

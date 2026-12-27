@@ -167,11 +167,13 @@ async def execute_batch_translate_job(
             details=job.result_json,
         )
         metrics_registry.record_job_status(job.job_type, "completed")
+        metrics_registry.record_worker_run(task="l10n.batch_translate", status="completed")
         await session.commit()
     except Exception as exc:  # pragma: no cover - defensive failure path
         job.status = "failed"
         job.error_message = str(exc)
         metrics_registry.record_job_status(job.job_type, "failed")
+        metrics_registry.record_worker_run(task="l10n.batch_translate", status="failed")
         await session.commit()
 
     await session.refresh(job)
@@ -257,11 +259,13 @@ async def execute_qa_scan_job(
             details=job.result_json,
         )
         metrics_registry.record_job_status(job.job_type, "completed")
+        metrics_registry.record_worker_run(task="l10n.qa_scan", status="completed")
         await session.commit()
     except Exception as exc:  # pragma: no cover
         job.status = "failed"
         job.error_message = str(exc)
         metrics_registry.record_job_status(job.job_type, "failed")
+        metrics_registry.record_worker_run(task="l10n.qa_scan", status="failed")
         await session.commit()
 
     await session.refresh(job)
@@ -269,12 +273,181 @@ async def execute_qa_scan_job(
     return job
 
 
-async def _run_worker_coroutine(coro_fn: Callable[[AsyncSession, Settings], Any]) -> None:
+async def execute_audit_chain_integrity_check(
+    session: AsyncSession,
+    *,
+    mode: str = "inline",
+) -> dict[str, Any]:
+    """Verify SHA-256 audit hash chain integrity and refresh Prometheus health gauge."""
+    from app.core.telemetry import refresh_live_telemetry_gauges
+
+    verification = await refresh_live_telemetry_gauges(session)
+    status_label = "completed" if verification.valid else "degraded"
+    metrics_registry.record_worker_run(
+        task="audit_chain_integrity_check",
+        status=status_label,
+        mode=mode,
+    )
+    return {
+        "valid": verification.valid,
+        "total_events": verification.total_events,
+        "verified_events": verification.verified_events,
+        "head_hash": verification.head_hash,
+        "broken_at_index": verification.broken_at_index,
+        "broken_event_id": verification.broken_event_id,
+        "reason": verification.reason,
+    }
+
+
+async def execute_qa_missing_key_gate_sweep(
+    session: AsyncSession,
+    *,
+    mode: str = "inline",
+) -> dict[str, Any]:
+    """Evaluate CI missing-key release gates across all projects and refresh QA gate metrics."""
+    from app.models.localization import QaFinding
+    from app.review.service import evaluate_ci_gate
+
+    projects = list((await session.execute(select(Project))).scalars())
+    passed_projects = 0
+    blocked_projects = 0
+    total_missing_keys = 0
+    project_reports: list[dict[str, Any]] = []
+
+    for project in projects:
+        source_keys = list(
+            (
+                await session.execute(
+                    select(SourceKey)
+                    .where(SourceKey.project_id == project.id)
+                    .order_by(SourceKey.key_name.asc())
+                )
+            ).scalars()
+        )
+        translations = list(
+            (
+                await session.execute(
+                    select(TranslationEntry).where(TranslationEntry.project_id == project.id)
+                )
+            ).scalars()
+        )
+        open_errors = set(
+            (
+                await session.execute(
+                    select(QaFinding.translation_id).where(
+                        QaFinding.project_id == project.id,
+                        QaFinding.resolved.is_(False),
+                        QaFinding.severity == "error",
+                    )
+                )
+            ).scalars()
+        )
+        gate = evaluate_ci_gate(
+            project=project,
+            source_keys=source_keys,
+            translations=translations,
+            error_translation_ids=open_errors,
+            fail_on_missing=True,
+            fail_on_stale=True,
+            fail_on_qa_errors=True,
+        )
+        if gate.passed:
+            passed_projects += 1
+        else:
+            blocked_projects += 1
+        proj_missing = sum(loc.missing_keys for loc in gate.locales)
+        total_missing_keys += proj_missing
+        project_reports.append(
+            {
+                "project_id": project.id,
+                "slug": project.slug,
+                "passed": gate.passed,
+                "missing_keys": proj_missing,
+                "blocking_issue_count": len(gate.blocking_issues),
+            }
+        )
+
+    metrics_registry.record_worker_run(
+        task="qa_missing_key_gate_sweep",
+        status="completed",
+        mode=mode,
+    )
+    return {
+        "projects_evaluated": len(projects),
+        "passed_projects": passed_projects,
+        "blocked_projects": blocked_projects,
+        "total_missing_keys": total_missing_keys,
+        "projects": project_reports,
+    }
+
+
+async def execute_stale_translation_qa_refresh(
+    session: AsyncSession,
+    *,
+    mode: str = "inline",
+) -> dict[str, Any]:
+    """Re-run deterministic QA checks across non-missing translations in all projects."""
+    projects = list((await session.execute(select(Project))).scalars())
+    scanned_translations = 0
+    findings_total = 0
+
+    for project in projects:
+        source_keys = {
+            sk.id: sk
+            for sk in (
+                await session.execute(
+                    select(SourceKey).where(SourceKey.project_id == project.id)
+                )
+            ).scalars()
+        }
+        translations = list(
+            (
+                await session.execute(
+                    select(TranslationEntry).where(TranslationEntry.project_id == project.id)
+                )
+            ).scalars()
+        )
+        glossary_terms = await load_project_glossary(session, project.id)
+        for tr in translations:
+            sk = source_keys.get(tr.source_key_id)
+            if sk is None or tr.status == "missing":
+                continue
+            findings = await sync_translation_qa(
+                session,
+                project=project,
+                source_key=sk,
+                translation=tr,
+                glossary_terms=glossary_terms,
+                include_nuance=True,
+            )
+            scanned_translations += 1
+            findings_total += len(findings)
+
+    await session.commit()
+    metrics_registry.record_worker_run(
+        task="stale_translation_qa_refresh",
+        status="completed",
+        mode=mode,
+    )
+    return {
+        "projects_scanned": len(projects),
+        "scanned_translations": scanned_translations,
+        "findings_total": findings_total,
+    }
+
+
+async def _run_worker_coroutine(
+    coro_fn: Callable[[AsyncSession, Settings], Any],
+    *,
+    database_url_override: str | None = None,
+) -> Any:
     cfg = get_settings()
+    if database_url_override:
+        cfg = cfg.model_copy(update={"database_url": database_url_override})
     engine, factory = build_worker_session_factory(cfg)
     try:
         async with factory() as session:
-            await coro_fn(session, cfg)
+            return await coro_fn(session, cfg)
     finally:
         await engine.dispose()
 
@@ -312,6 +485,85 @@ def celery_qa_scan_task(
             )
         )
     )
+
+
+@celery_app.task(name="l10n.audit_chain_integrity_check")
+def celery_audit_chain_integrity_task(
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Periodic Celery Beat task verifying the SHA-256 audit hash chain."""
+    result: dict[str, Any] = asyncio.run(
+        _run_worker_coroutine(
+            lambda session, _cfg: execute_audit_chain_integrity_check(session, mode="celery"),
+            database_url_override=database_url,
+        )
+    )
+    return result
+
+
+@celery_app.task(name="l10n.qa_missing_key_gate_sweep")
+def celery_qa_missing_key_gate_sweep_task(
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Periodic Celery Beat task evaluating CI missing-key release gates."""
+    result: dict[str, Any] = asyncio.run(
+        _run_worker_coroutine(
+            lambda session, _cfg: execute_qa_missing_key_gate_sweep(session, mode="celery"),
+            database_url_override=database_url,
+        )
+    )
+    return result
+
+
+@celery_app.task(name="l10n.stale_translation_qa_refresh")
+def celery_stale_translation_qa_refresh_task(
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Periodic Celery Beat task refreshing deterministic QA findings across projects."""
+    result: dict[str, Any] = asyncio.run(
+        _run_worker_coroutine(
+            lambda session, _cfg: execute_stale_translation_qa_refresh(session, mode="celery"),
+            database_url_override=database_url,
+        )
+    )
+    return result
+
+
+_SCHEDULED_CELERY_TASKS: dict[str, Any] = {
+    "audit_chain_integrity_check": celery_audit_chain_integrity_task,
+    "qa_missing_key_gate_sweep": celery_qa_missing_key_gate_sweep_task,
+    "stale_translation_qa_refresh": celery_stale_translation_qa_refresh_task,
+}
+
+
+async def dispatch_scheduled_worker_task(
+    session: AsyncSession,
+    task_key: str,
+    settings: Settings,
+) -> tuple[str, str, dict[str, Any]]:
+    """Run a scheduled worker task via Celery when enabled, else inline on the active session."""
+    if task_key not in _SCHEDULED_CELERY_TASKS:
+        raise KeyError(f"Unknown worker task key: {task_key}")
+
+    if settings.task_execution_mode == "celery":
+        try:  # pragma: no cover - requires live Redis broker
+            async_res = _SCHEDULED_CELERY_TASKS[task_key].delay()
+            metrics_registry.record_worker_run(task=task_key, status="queued", mode="celery")
+            return "queued", "celery", {"celery_task_id": str(async_res.id)}
+        except Exception as exc:
+            logger.warning(
+                "celery_scheduled_dispatch_fallback_inline",
+                task=task_key,
+                error=str(exc),
+            )
+
+    if task_key == "audit_chain_integrity_check":
+        result = await execute_audit_chain_integrity_check(session, mode="inline")
+    elif task_key == "qa_missing_key_gate_sweep":
+        result = await execute_qa_missing_key_gate_sweep(session, mode="inline")
+    else:
+        result = await execute_stale_translation_qa_refresh(session, mode="inline")
+    return "completed", "inline", result
 
 
 async def dispatch_batch_translate_job(

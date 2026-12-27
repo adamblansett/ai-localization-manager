@@ -134,8 +134,27 @@ def _get_limiter(request: Request) -> SlidingWindowRateLimiter:
     return created
 
 
+RATE_LIMIT_EXEMPT_PATHS: frozenset[str] = frozenset(
+    {
+        "/metrics",
+        "/api/v1/metrics",
+        "/api/v1/health",
+        "/api/v1/health/live",
+        "/api/v1/health/ready",
+    }
+)
+
+
+def is_rate_limit_exempt(path: str) -> bool:
+    """Return True if a path (such as Prometheus /metrics or health probes) bypasses limits."""
+    normalized = path.rstrip("/") or "/"
+    return normalized in RATE_LIMIT_EXEMPT_PATHS
+
+
 async def rate_limit_auth(request: Request) -> None:
     """Enforce per-IP sliding-window limit on authentication endpoints."""
+    if is_rate_limit_exempt(request.url.path):
+        return
     settings = _resolve_settings(request)
     if not settings.rate_limit_enabled:
         return
@@ -157,6 +176,8 @@ async def rate_limit_auth(request: Request) -> None:
 
 async def rate_limit_llm(request: Request) -> None:
     """Enforce per-IP sliding-window limit on LLM translation & nuance endpoints."""
+    if is_rate_limit_exempt(request.url.path):
+        return
     settings = _resolve_settings(request)
     if not settings.rate_limit_enabled:
         return

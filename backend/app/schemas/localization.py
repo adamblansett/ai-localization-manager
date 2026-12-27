@@ -365,7 +365,20 @@ class AuditEventRead(BaseModel):
     entity_type: str
     entity_id: str
     details: dict[str, Any]
+    chain_index: int = 0
+    previous_hash: str = ""
+    entry_hash: str = ""
     created_at: datetime
+
+
+class AuditChainVerificationRead(BaseModel):
+    valid: bool
+    total_events: int
+    verified_events: int
+    head_hash: str
+    broken_at_index: int | None = None
+    broken_event_id: str | None = None
+    reason: str | None = None
 
 
 class UserRead(BaseModel):
@@ -492,3 +505,29 @@ class GitExportPrResponse(BaseModel):
     ci_gate_passed: bool
     pr_url: str | None = None
     files: list[GitExportPrFile]
+
+
+class WorkerScheduleRead(BaseModel):
+    task_key: str
+    celery_task_name: str
+    description: str
+    interval_seconds: float
+    schedule_label: str
+    enabled: bool
+
+
+class WorkerSchedulesResponse(BaseModel):
+    execution_mode: str
+    broker_configured: bool
+    beat_schedule_count: int
+    schedules: list[WorkerScheduleRead]
+
+
+class WorkerTaskRunResponse(BaseModel):
+    task_key: str
+    celery_task_name: str
+    status: Literal["completed", "queued", "failed"]
+    execution_mode: Literal["inline", "celery"]
+    duration_ms: float
+    result: dict[str, Any]
+

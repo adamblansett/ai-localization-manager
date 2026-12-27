@@ -1,3 +1,5 @@
+import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -14,6 +16,7 @@ from app.catalogs.diff import (
 )
 from app.core.metrics import metrics_registry
 from app.models.localization import (
+    AUDIT_GENESIS_HASH,
     AuditEvent,
     GlossaryTerm,
     Project,
@@ -36,6 +39,45 @@ class CiGateResult:
     blocking_issues: list[dict[str, Any]] = field(default_factory=list)
 
 
+@dataclass
+class AuditChainVerification:
+    """Live SHA-256 tamper-evidence audit chain verification result."""
+
+    valid: bool
+    total_events: int
+    verified_events: int
+    head_hash: str
+    broken_at_index: int | None = None
+    broken_event_id: str | None = None
+    reason: str | None = None
+
+
+def compute_audit_entry_hash(
+    *,
+    chain_index: int,
+    previous_hash: str,
+    project_id: str | None,
+    actor: str,
+    action: str,
+    entity_type: str,
+    entity_id: str,
+    details: dict[str, Any],
+) -> str:
+    """Compute canonical SHA-256 digest linking an audit event to its predecessor."""
+    payload = {
+        "chain_index": chain_index,
+        "previous_hash": previous_hash,
+        "project_id": project_id,
+        "actor": actor,
+        "action": action,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "details": details,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 async def record_audit_event(
     session: AsyncSession,
     *,
@@ -46,18 +88,122 @@ async def record_audit_event(
     entity_id: str,
     details: dict[str, Any] | None = None,
 ) -> AuditEvent:
-    """Append an immutable audit trail event to the database session."""
-    event = AuditEvent(
+    """Append a SHA-256 hash-chained immutable audit trail event to the database session."""
+    latest = (
+        await session.execute(
+            select(AuditEvent)
+            .order_by(
+                AuditEvent.chain_index.desc(),
+                AuditEvent.created_at.desc(),
+                AuditEvent.id.desc(),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    next_index = (latest.chain_index + 1) if latest is not None else 1
+    previous_hash = (
+        latest.entry_hash if (latest is not None and latest.entry_hash) else AUDIT_GENESIS_HASH
+    )
+    resolved_actor = actor.strip() or "system"
+    resolved_details = details or {}
+    entry_hash = compute_audit_entry_hash(
+        chain_index=next_index,
+        previous_hash=previous_hash,
         project_id=project_id,
-        actor=actor.strip() or "system",
+        actor=resolved_actor,
         action=action,
         entity_type=entity_type,
         entity_id=entity_id,
-        details_json=details or {},
+        details=resolved_details,
+    )
+
+    event = AuditEvent(
+        project_id=project_id,
+        actor=resolved_actor,
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        details_json=resolved_details,
+        chain_index=next_index,
+        previous_hash=previous_hash,
+        entry_hash=entry_hash,
     )
     session.add(event)
     await session.flush()
     return event
+
+
+async def verify_audit_chain(session: AsyncSession) -> AuditChainVerification:
+    """Verify full SHA-256 hash chain integrity across all persisted AuditEvent rows."""
+    events = list(
+        (
+            await session.execute(
+                select(AuditEvent).order_by(
+                    AuditEvent.chain_index.asc(),
+                    AuditEvent.created_at.asc(),
+                    AuditEvent.id.asc(),
+                )
+            )
+        ).scalars()
+    )
+
+    expected_prev = AUDIT_GENESIS_HASH
+    verified = 0
+    for expected_idx, ev in enumerate(events, start=1):
+        if ev.chain_index != expected_idx:
+            metrics_registry.set_audit_chain_health(valid=False, total_events=len(events))
+            return AuditChainVerification(
+                valid=False,
+                total_events=len(events),
+                verified_events=verified,
+                head_hash=expected_prev,
+                broken_at_index=expected_idx,
+                broken_event_id=ev.id,
+                reason=f"Expected chain_index {expected_idx}, found {ev.chain_index}.",
+            )
+        if ev.previous_hash != expected_prev:
+            metrics_registry.set_audit_chain_health(valid=False, total_events=len(events))
+            return AuditChainVerification(
+                valid=False,
+                total_events=len(events),
+                verified_events=verified,
+                head_hash=expected_prev,
+                broken_at_index=expected_idx,
+                broken_event_id=ev.id,
+                reason="Previous hash mismatch detected in audit chain.",
+            )
+        expected_hash = compute_audit_entry_hash(
+            chain_index=ev.chain_index,
+            previous_hash=ev.previous_hash,
+            project_id=ev.project_id,
+            actor=ev.actor,
+            action=ev.action,
+            entity_type=ev.entity_type,
+            entity_id=ev.entity_id,
+            details=dict(ev.details_json or {}),
+        )
+        if ev.entry_hash != expected_hash:
+            metrics_registry.set_audit_chain_health(valid=False, total_events=len(events))
+            return AuditChainVerification(
+                valid=False,
+                total_events=len(events),
+                verified_events=verified,
+                head_hash=expected_prev,
+                broken_at_index=expected_idx,
+                broken_event_id=ev.id,
+                reason="SHA-256 entry hash mismatch (audit record tampered).",
+            )
+        expected_prev = ev.entry_hash
+        verified += 1
+
+    metrics_registry.set_audit_chain_health(valid=True, total_events=len(events))
+    return AuditChainVerification(
+        valid=True,
+        total_events=len(events),
+        verified_events=verified,
+        head_hash=expected_prev,
+    )
 
 
 async def sync_translation_qa(
@@ -214,6 +360,10 @@ def evaluate_ci_gate(
             )
 
     passed = len(blocking) == 0 and len(target_locales) > 0
+    metrics_registry.record_qa_missing_key_gate(
+        passed=passed,
+        missing_keys_by_locale={item.locale: item.missing_keys for item in summaries},
+    )
     return CiGateResult(
         passed=passed,
         exit_code=0 if passed else 1,

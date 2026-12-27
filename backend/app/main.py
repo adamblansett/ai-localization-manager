@@ -5,7 +5,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, select
 
+from app import APP_VERSION
 from app.api.deps import seed_demo_users
+from app.api.v1.metrics import root_metrics_router
 from app.api.v1.router import api_v1_router
 from app.core.config import Settings, get_settings, validate_production_security
 from app.core.middleware import SecurityHeadersMiddleware
@@ -46,7 +48,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     application = FastAPI(
         title=cfg.app_name,
-        version="0.1.0",
+        version=APP_VERSION,
         description=(
             "Open-source, self-hosted AI localization and translation management platform "
             "for multi-locale asset sync, translation memory QA, and cultural nuance "
@@ -64,6 +66,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     application.add_middleware(SecurityHeadersMiddleware, settings=cfg)
+    application.include_router(root_metrics_router)
     application.include_router(api_v1_router, prefix=cfg.api_v1_prefix)
     configure_telemetry(application, cfg)
     return application
